@@ -14,6 +14,10 @@
 #include <mutex>
 #include <array>
 #include "measurement.hpp"
+#include "marker.hpp"
+#include <QCheckBox>
+#include <unordered_map>
+#include <deque>
 
 OBS_DECLARE_MODULE()
 MODULE_EXPORT const char *obs_module_description(void) { return "NuyoX Capture Analyzer v0.1.0"; }
@@ -23,12 +27,47 @@ struct Probe {
     uint64_t repeat=0, sampled=0;
     std::array<uint8_t, 144> last{};
     bool haveLast=false;
+    nuyox::MarkerStats markers;
 };
 std::mutex mx;
 Probe input, output;
 std::atomic<bool> measuring{false};
 std::atomic<unsigned> filters{0};
 std::atomic<uint64_t> skipped{0};
+std::atomic<bool> markerMode{false};
+QCheckBox *markerCheck=nullptr;
+struct Seen { uint64_t serial; bool ambiguous; };
+std::unordered_map<uint32_t,Seen> seen;
+std::deque<std::pair<uint32_t,uint64_t>> order;
+nuyox::MarkerStats selected;
+uint64_t unmatched=0, ambiguous=0, matched=0;
+void remember(uint32_t id,uint64_t serial) {
+    auto found=seen.find(id);
+    bool repeated=found!=seen.end();
+    seen[id]={serial,repeated};
+    order.emplace_back(id,serial);
+    if(order.size()>1024) {
+        auto old=order.front(); order.pop_front();
+        auto it=seen.find(old.first);
+        if(it!=seen.end()&&it->second.serial==old.second) seen.erase(it);
+    }
+}
+std::optional<uint32_t> inputMarker(const obs_source_frame *f) {
+    if(!f->data[0]||f->width<8||f->height<8) return {};
+    unsigned stride=1, offset=0; bool rgb=false;
+    switch(f->format) {
+    case VIDEO_FORMAT_NV12: case VIDEO_FORMAT_I420: case VIDEO_FORMAT_I444: break;
+    case VIDEO_FORMAT_YUY2: stride=2; break;
+    case VIDEO_FORMAT_UYVY: stride=2; offset=1; break;
+    case VIDEO_FORMAT_BGRA: case VIDEO_FORMAT_BGRX: case VIDEO_FORMAT_RGBA: stride=4; rgb=true; break;
+    default: return {};
+    }
+    if(uint64_t(f->width)*stride>f->linesize[0]) return {};
+    return nuyox::decode([&](unsigned x,unsigned y) {
+        auto *q=f->data[0]+uint64_t((2*y+1)*f->height/16)*f->linesize[0]+uint64_t((2*x+1)*f->width/16)*stride;
+        return rgb?(int(q[0])+q[1]+q[2])/3:int(q[offset]);
+    });
+}
 uint64_t beginNs=0, warmUntil=0;
 uint32_t lagStart=0;
 bool connected=false, calibration=false;
@@ -45,6 +84,19 @@ void raw(void *,video_data *f) {
     if(!lock) { ++skipped; return; }
     if(!measuring || now<warmUntil) return;
     record(output,f->timestamp,now);
+    if(markerMode && f->data[0] && f->linesize[0]>=160) {
+        auto id=nuyox::decode([&](unsigned x,unsigned y) {
+            return int(f->data[0][((2*y+1)*90/16)*f->linesize[0]+(2*x+1)*160/16]);
+        });
+        output.markers.push(id);
+        if(!id) selected.push({});
+        else {
+            auto it=seen.find(*id);
+            if(it==seen.end()) { ++unmatched; selected.push({}); }
+            else if(it->second.ambiguous) { ++ambiguous; selected.push({}); }
+            else { ++matched; selected.push(uint32_t(it->second.serial)); }
+        }
+    }
     // Raw callback requests 160x90 I420. Compare only a sparse luma grid.
     if(!f->data[0] || f->linesize[0]<160) return;
     std::array<uint8_t,144> sample{};
@@ -62,7 +114,14 @@ obs_source_frame *filterVideo(void *,obs_source_frame *f) {
     auto now=os_gettime_ns();
     std::unique_lock<std::mutex> lock(mx,std::try_to_lock);
     if(!lock) { ++skipped; return f; }
-    if(measuring && now>=warmUntil) record(input,f->timestamp,now);
+    if(measuring && now>=warmUntil) {
+        record(input,f->timestamp,now);
+        if(markerMode) {
+            auto id=inputMarker(f);
+            input.markers.push(id);
+            if(id) remember(*id,input.media.count);
+        }
+    }
     return f;
 }
 void stop() {
@@ -76,6 +135,8 @@ void start(bool timed) {
     {
         std::lock_guard<std::mutex> lock(mx);
         input={}; output={}; skipped=0; calibration=timed;
+        markerMode=markerCheck->isChecked(); seen.clear(); order.clear(); selected={};
+        matched=unmatched=ambiguous=0;
         beginNs=os_gettime_ns(); warmUntil=beginNs+(timed?10000000000ULL:0);
         lagStart=obs_get_lagged_frames();
     }
@@ -105,16 +166,34 @@ void refresh() {
         if(now<warmUntil) status->setText("Stabilizing (10 s)");
         else status->setText(QString("Calibration: %1 / 120 s").arg((now-warmUntil)/1e9,0,'f',1));
     }
-    Probe a,b;
-    { std::lock_guard<std::mutex> lock(mx); a=input; b=output; }
+    Probe a,b; nuyox::MarkerStats sel; uint64_t ok,miss,amb;
+    { std::lock_guard<std::mutex> lock(mx); a=input; b=output; sel=selected; ok=matched; miss=unmatched; amb=ambiguous; }
     inLabel->setText(filters==1?metrics(a):"Add exactly one NuyoX Input Timing filter to an async capture source.");
     outLabel->setText(metrics(b));
     const auto lag=obs_get_lagged_frames();
-    detail->setText(QString("Sampled luma repeats: %1 / %2 (not verified duplicates)\n"
+    QString report=QString("Sampled luma repeats: %1 / %2 (not verified duplicates)\n"
                            "OBS lagged frames: %3 | analyzer lock misses: %4\n"
-                           "Exact frame IDs and audio calibration: not implemented")
+                           "Audio calibration: not implemented")
         .arg(qulonglong(b.repeat)).arg(qulonglong(b.sampled))
-        .arg(qulonglong(lag>=lagStart?lag-lagStart:0)).arg(qulonglong(skipped.load())));
+        .arg(qulonglong(lag>=lagStart?lag-lagStart:0)).arg(qulonglong(skipped.load()));
+    if(markerMode) {
+        auto histogram=[](const nuyox::MarkerStats &s) {
+            QString h;
+            for(unsigned i=0;i<10;++i) if(s.steps[i])
+                h+=QString("  +%1: %2").arg(i==9?QString("9+"):QString::number(i)).arg(qulonglong(s.steps[i]));
+            return h.isEmpty()?QString("N/A"):h;
+        };
+        report+=QString("\n\nReference IDs decoded: input %1/%2 | output %3/%4"
+                        "\nInput ID steps: %5\nOutput ID steps: %6"
+                        "\nMatched input frame positions: %7 | unmatched: %8 | ambiguous: %9"
+                        "\nOBS source selection steps: %10")
+            .arg(qulonglong(a.markers.decoded)).arg(qulonglong(a.media.count))
+            .arg(qulonglong(b.markers.decoded)).arg(qulonglong(b.media.count))
+            .arg(histogram(a.markers)).arg(histogram(b.markers))
+            .arg(qulonglong(ok)).arg(qulonglong(miss)).arg(qulonglong(amb)).arg(histogram(sel));
+        if(skipped.load() || filters!=1) report+="\nWARNING: incomplete probe data; do not treat steps as conclusive.";
+    }
+    detail->setText(report);
 }
 void onEvent(enum obs_frontend_event e,void *) {
     if(e==OBS_FRONTEND_EVENT_EXIT) stop();
@@ -134,6 +213,8 @@ bool obs_module_load(void) {
     auto *live=new QPushButton("Start Live Analysis");
     auto *cal=new QPushButton("120-second measurement");
     auto *end=new QPushButton("Stop");
+    markerCheck=new QCheckBox("Reference ID test (full-screen grid, no overlays)");
+    layout->addWidget(markerCheck);
     layout->addWidget(live); layout->addWidget(cal); layout->addWidget(end);
     layout->addWidget(new QLabel("Capture input (async filter)"));
     inLabel=new QLabel; inLabel->setWordWrap(true); layout->addWidget(inLabel);

@@ -1,0 +1,11 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>NuyoX Reference Generator</title>
+<style>html,body{margin:0;background:#000;color:white;font:18px system-ui}canvas{display:block;width:100vw;height:100vh;image-rendering:pixelated}#setup{position:absolute;inset:0;display:grid;place-content:center;text-align:center;background:#171717}button{font:inherit;padding:14px}</style>
+<canvas id="grid" width="8" height="8"></canvas><div id="setup"><h1>NuyoX Reference Generator</h1><p>Move to the gaming display and start fullscreen.<br>Capture the complete grid, no crop or overlays. Esc exits.</p><button id="go">Start reference test</button></div>
+<script>
+const canvas=document.querySelector('canvas'),ctx=canvas.getContext('2d'),setup=document.querySelector('#setup');
+let id=0,running=false;
+function crc(n){let c=65535;for(let i=3;i>=0;i--){c^=((n>>>(i*8))&255)<<8;for(let j=0;j<8;j++)c=((c<<1)^((c&32768)?4129:0))&65535;}return c;}
+function render(){if(!running)return;id=(id+1)>>>0;const words=[0xA69C,id>>>16,id&65535,crc(id)];for(let i=0;i<64;i++){ctx.fillStyle=(words[i>>4]&(1<<(15-(i%16))))?'#fff':'#000';ctx.fillRect(i%8,i>>3,1,1);}requestAnimationFrame(render);}
+document.querySelector('#go').onclick=async()=>{try{await document.documentElement.requestFullscreen();running=true;setup.style.display='none';requestAnimationFrame(render);}catch(e){alert(e.message);}};
+document.addEventListener('fullscreenchange',()=>{if(!document.fullscreenElement){running=false;setup.style.display='grid';}});
+</script></html>
