@@ -3,6 +3,7 @@
 #include "marker.hpp"
 #include "audio_sync.hpp"
 #include "audio_session.hpp"
+#include "render_sync_math.hpp"
 #include <iostream>
 #define CHECK(x) do { if(!(x)) { std::cerr << "Failed: " #x << '\n'; return 1; } } while(0)
 int main() {
@@ -76,5 +77,12 @@ int main() {
     CHECK(session.tick(420*sec,60)==AudioFinish::duration);
     session.start(500*sec);
     CHECK(session.pairs==0 && session.tick(502*sec,1)==AudioFinish::none);
-    std::cout << "Cadence and audio session core tests passed\n";
+    CHECK(nuyox::delayFrames(72,1000.0/60)==4);
+    CHECK(nuyox::delayFrames(72,1000.0/120)==9);
+    CHECK(nuyox::delayFrames(-30,1000.0/60)==0);
+    CHECK(nuyox::responseMatches(72,-28,6,1000.0/60));
+    CHECK(!nuyox::responseMatches(72,65,6,1000.0/60));
+    CHECK(nuyox::residualAcceptable(5.3,1000.0/60));
+    CHECK(!nuyox::residualAcceptable(35,1000.0/60));
+    std::cout << "Cadence and render calibration core tests passed\n";
 }
