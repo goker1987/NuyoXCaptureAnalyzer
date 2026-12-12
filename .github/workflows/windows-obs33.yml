@@ -4,7 +4,7 @@ on:
     branches: [main]
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     runs-on: windows-2025-vs2026
@@ -55,3 +55,15 @@ jobs:
           name: NuyoXCaptureAnalyzer-0.1.0-OBS33.0.3-Windows-x64
           path: package/
           if-no-files-found: error
+      - name: Publish experimental Windows package
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $archive = "NuyoXCaptureAnalyzer-0.1.0-OBS33.0.3-Windows-x64.zip"
+          Copy-Item scripts/Install.cmd package/Install.cmd
+          Compress-Archive -Path package/* -DestinationPath $archive -Force
+          $tag = "v0.1.0-preview.$env:GITHUB_RUN_NUMBER"
+          gh release create $tag $archive --target $env:GITHUB_SHA --prerelease --title "NuyoX Capture Analyzer 0.1.0 preview $env:GITHUB_RUN_NUMBER" --notes "Experimental OBS 33.0.3 x64 plugin. Core tests passed and DLL compiled; hardware validation pending. Extract ZIP, close OBS and run Install.cmd as administrator. Live timing only; frame-ID matching and audio calibration are not implemented."
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
