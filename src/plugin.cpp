@@ -18,7 +18,7 @@
 #include "render_sync_filter.hpp"
 #include "live_trace.hpp"
 OBS_DECLARE_MODULE()
-MODULE_EXPORT const char *obs_module_description(void){return "NuyoX OBS Engine Analyzer v0.3.1";}
+MODULE_EXPORT const char *obs_module_description(void){return "NuyoX OBS Engine Analyzer v0.3.2";}
 namespace {
 nuyox::LiveTrace trace;
 using nuyox::LiveLane;using nuyox::LiveEvent;
@@ -52,8 +52,10 @@ void detachOne(obs_output_t *&o,void *param){if(o){obs_output_remove_packet_call
 void detach(){detachOne(stream,nullptr);detachOne(recording,&recordToken);}
 void syncStream(){
     auto *next=obs_frontend_streaming_active()?obs_frontend_get_streaming_output():nullptr;trace.streamActive=next!=nullptr;
+    trace.setSession(false,next!=nullptr);
     if(next!=stream){detachOne(stream,nullptr);++streamGen;stream=next;if(stream)obs_output_add_packet_callback(stream,packet,nullptr);}else if(next)obs_output_release(next);
     auto *rec=obs_frontend_recording_active()?obs_frontend_get_recording_output():nullptr;trace.recordingActive=rec!=nullptr;
+    trace.setSession(true,rec!=nullptr);
     if(rec!=recording){detachOne(recording,&recordToken);++recordGen;recording=rec;if(recording)obs_output_add_packet_callback(recording,packet,&recordToken);}else if(rec)obs_output_release(rec);
 }
 const char *filterName(void*){return "NuyoX Input Timing";}
@@ -93,16 +95,17 @@ void poll(){
         .arg(capture?QString::fromUtf8(obs_source_get_name(capture)):QString("Add one active NuyoX Input Timing filter"))
         .arg(target>0?1000./target:0,0,'f',3).arg(result.async_input,0,'f',3).arg(result.async_rendered,0,'f',3)
         .arg(double(result.async_input_best)/1e6,0,'f',2).arg(double(result.async_input_worst)/1e6,0,'f',2)
-        .arg(trace.failed()?"CSV write error":"Automatic CSV logging").arg(qulonglong(trace.drops())));
+        .arg(trace.failed()?"CSV write error":"Automatic CSV + session logs").arg(qulonglong(trace.drops())));
 }
 void stop(){
     if(exiting)return;exiting=true;if(timer)timer->stop();
-    if(running.exchange(false)){detach();obs_remove_tick_callback(tick,nullptr);obs_remove_main_rendered_callback(rendered,nullptr);source_profiler_enable(false);}
+    if(running.exchange(false)){detach();trace.setSession(false,false);trace.setSession(true,false);obs_remove_tick_callback(tick,nullptr);obs_remove_main_rendered_callback(rendered,nullptr);source_profiler_enable(false);}
     if(capture){obs_source_release(capture);capture=nullptr;}trace.stop();
 }
 void event(enum obs_frontend_event e,void*){
     if(e==OBS_FRONTEND_EVENT_EXIT){nuyox::cancelRenderCalibration();stop();}
     else if(e==OBS_FRONTEND_EVENT_FINISHED_LOADING)poll();
+    else if(e==OBS_FRONTEND_EVENT_RECORDING_STARTED||e==OBS_FRONTEND_EVENT_RECORDING_STOPPED||e==OBS_FRONTEND_EVENT_STREAMING_STARTED||e==OBS_FRONTEND_EVENT_STREAMING_STOPPED){if(running)syncStream();}
     else if(e==OBS_FRONTEND_EVENT_SCENE_CHANGED||e==OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED||e==OBS_FRONTEND_EVENT_STREAMING_STARTING||e==OBS_FRONTEND_EVENT_RECORDING_STARTING||e==OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTING){nuyox::cancelRenderCalibration();++sourceGen;}
 }
 }
@@ -110,7 +113,7 @@ bool obs_module_load(void){
     obs_source_info f{};f.id="nuyox_input_timing";f.type=OBS_SOURCE_TYPE_FILTER;f.output_flags=OBS_SOURCE_ASYNC_VIDEO;f.get_name=filterName;f.create=makeFilter;f.destroy=destroyFilter;f.get_properties=props;f.filter_video=filterVideo;obs_register_source(&f);
     nuyox::registerRenderSync();
     auto *w=new QWidget;dock=w;auto *layout=new QVBoxLayout(w);layout->setContentsMargins(6,6,6,6);
-    auto *head=new QLabel("NuyoX OBS Engine Analyzer | 0.3.1");head->setStyleSheet("font-size:16px;font-weight:600");layout->addWidget(head);
+    auto *head=new QLabel("NuyoX OBS Engine Analyzer | 0.3.2");head->setStyleSheet("font-size:16px;font-weight:600");layout->addWidget(head);
     info=new QLabel("Waiting for OBS");info->setWordWrap(true);layout->addWidget(info);
     auto *scroll=new QScrollArea;scroll->setWidgetResizable(true);scroll->setWidget(new nuyox::LiveGraph(trace));layout->addWidget(scroll,1);
     auto *note=new QLabel("Ingress: rolling profiler summary. Green/gold: mean/max. Live: engine callbacks, not screen presentation. Exact buffer decisions unavailable.");note->setWordWrap(true);layout->addWidget(note);

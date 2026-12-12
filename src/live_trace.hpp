@@ -19,6 +19,9 @@
 #include <QScrollArea>
 #include <QString>
 #include <fstream>
+#include <sstream>
+#include <locale>
+#include <memory>
 #include <filesystem>
 #include <iomanip>
 #include <thread>
@@ -40,21 +43,84 @@ class LiveTrace {
     QString path;
     std::atomic<double> target{0};
     unsigned configured=0;
+    struct SessionCommand { bool recording=false,on=false; uint64_t at=0; QString stamp; double targetMs=0; };
+    struct SessionFile {
+        bool recording=false; uint64_t begin=0,end=0;
+        std::ofstream file;
+    };
+    std::mutex sessionMutex;
+    std::vector<SessionCommand> sessionCommands;
+    std::array<bool,2> sessionRequested{};
+    std::vector<std::unique_ptr<SessionFile>> sessions; // writer thread only
+    unsigned sessionSerial=0;
+    static constexpr const char *csvHeader="stream,monotonic_ns,media_timestamp_ns,elapsed_ms,callback_interval_ms,media_interval_ms,queue_drops,obs_tick_ns,generation,relative_phase_ms,selection_error_ms,a,b,c,d";
+    std::string row(const char *lane,const LiveEvent &e,const LivePoint &p,uint64_t drops){
+        std::ostringstream f;f.imbue(std::locale::classic());f<<std::fixed<<std::setprecision(4);
+        f<<lane<<','<<e.now<<','<<e.media<<','<<double(e.now>=epoch?e.now-epoch:0)/1e6<<',';
+        if(p.arrivalValid)f<<p.arrival;f<<',';
+        if(p.mediaValid)f<<p.media;f<<','<<drops<<','<<e.engine<<','<<e.generation<<',';
+        if(p.phaseValid)f<<p.phase;f<<',';if(p.errorValid)f<<p.error;
+        f<<','<<e.a<<','<<e.b<<','<<e.c<<','<<e.d;return f.str();
+    }
+    void boundary(SessionFile &s,const char *label,uint64_t at,double targetMs=0){
+        LiveEvent e{};e.now=at;e.a=targetMs;
+        s.file<<row(label,e,{},drops())<<','<<double(at>=s.begin?at-s.begin:0)/1e6<<'\n';
+        if(!s.file)error=true;
+    }
+    void processSessionCommands(){
+        std::vector<SessionCommand> cmds;
+        {std::lock_guard<std::mutex> lock(sessionMutex);cmds.swap(sessionCommands);}
+        for(auto &cmd:cmds){
+            if(cmd.on){
+                auto s=std::make_unique<SessionFile>();s->recording=cmd.recording;s->begin=cmd.at;
+                auto folder=QFileInfo(path).absolutePath()+"/"+(cmd.recording?"recording":"stream");
+                if(!QDir().mkpath(folder)){error=true;continue;}
+                auto filename=folder+"/"+(cmd.recording?"recording-":"stream-")+cmd.stamp+"-"+QString::number(++sessionSerial)+".csv";
+                s->file.open(std::filesystem::path(filename.toStdWString()),std::ios::out|std::ios::trunc);
+                if(!s->file){error=true;continue;}
+                s->file.imbue(std::locale::classic());s->file<<csvHeader<<",session_elapsed_ms\n"<<std::fixed<<std::setprecision(4);
+                boundary(*s,"session_start",cmd.at,cmd.targetMs);sessions.push_back(std::move(s));
+            }else{
+                for(auto &s:sessions)if(s->recording==cmd.recording&&!s->end)s->end=cmd.at;
+            }
+        }
+    }
+    void writeSessions(unsigned lane,uint64_t now,const std::string &line){
+        for(auto &s:sessions){
+            if(now<s->begin||(s->end&&now>s->end))continue;
+            if((lane==3&&s->recording)||(lane==5&&!s->recording))continue;
+            s->file<<line<<','<<double(now-s->begin)/1e6<<'\n';if(!s->file)error=true;
+        }
+    }
+    void finishSessions(bool all=false){
+        auto now=os_gettime_ns();
+        for(auto it=sessions.begin();it!=sessions.end();){
+            auto &s=**it;
+            if(all||(s.end&&now>=s.end&&now-s.end>=1000000000ULL)){
+                boundary(s,"session_end",s.end?s.end:now);s.file.flush();if(!s.file)error=true;
+                it=sessions.erase(it);
+            }else ++it;
+        }
+    }
+    void flushSessions(){for(auto &s:sessions){s->file.flush();if(!s->file)error=true;}}
+
     static const char* name(unsigned lane){static const char *n[]={"selected_source","obs_tick","composition","stream_video","ingress_profiler","recording_video"};return n[lane];}
     void consume(std::ofstream &file) {
         std::array<std::vector<LivePoint>,laneCount> points;
+        struct Pending {unsigned lane;uint64_t now;std::string line;};std::vector<Pending> pending;
         for(unsigned i=0;i<laneCount;++i){
             LiveEvent e;
             while(queues[i].pop(e)){
                 auto p=deltas[i].push(e);if(i==2&&e.a>=0)p.aux=e.a;if(i==3||i==5){p.aux=e.c;p.aux2=e.d;}points[i].push_back(p);
-                file<<name(i)<<','<<e.now<<','<<e.media<<','<<double(e.now-epoch)/1e6<<',';
-                if(p.arrivalValid)file<<p.arrival;file<<',';
-                if(p.mediaValid)file<<p.media;file<<','<<queues[i].dropped()<<','<<e.engine<<','<<e.generation<<',';
-                if(p.phaseValid)file<<p.phase;file<<',';if(p.errorValid)file<<p.error;
-                file<<','<<e.a<<','<<e.b<<','<<e.c<<','<<e.d<<'\n';
+                auto line=row(name(i),e,p,queues[i].dropped());file<<line<<'\n';
+                pending.push_back({i,e.now,std::move(line)});
                 if(i==4){points[i].back().media=e.a>0?1000.0/e.a:0;points[i].back().mediaValid=e.a>0;points[i].back().arrival=e.c;points[i].back().arrivalValid=e.c>0;}
             }
         }
+        processSessionCommands();
+        std::sort(pending.begin(),pending.end(),[](const Pending &a,const Pending &b){return a.now<b.now;});
+        for(auto &e:pending)writeSessions(e.lane,e.now,e.line);
+        finishSessions();
         if(!file)error=true;
         std::lock_guard<std::mutex> guard(graphMutex);
         auto now=os_gettime_ns();auto cutoff=now>12000000000ULL?now-12000000000ULL:0;
@@ -68,6 +134,8 @@ public:
     bool start(double targetMs,unsigned declared){
         stop();for(auto &q:queues)q.reset();deltas={};
         {std::lock_guard<std::mutex> guard(graphMutex);for(auto &r:recent)r.clear();}
+        {std::lock_guard<std::mutex> lock(sessionMutex);sessionCommands.clear();sessionRequested={};}
+        sessions.clear();sessionSerial=0;
         epoch=os_gettime_ns();target=targetMs;configured=declared;error=false;finish=false;
         auto dir=QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)+"/NuyoXCaptureAnalyzer/logs";
         if(!QDir().mkpath(dir)){error=true;path.clear();return false;}
@@ -86,6 +154,7 @@ public:
             while(!finish){
                 consume(f);
                 if(std::chrono::steady_clock::now()-flushAt>=std::chrono::seconds(1)){f.flush();if(!f)error=true;
+                    flushSessions();
                     if(f.tellp()>=std::streampos(32*1024*1024)){
                         f.close();auto next=basePath.chopped(4)+"-"+QString::number(++part)+".csv";
                         f.open(std::filesystem::path(next.toStdWString()),std::ios::out|std::ios::trunc);
@@ -95,13 +164,19 @@ public:
                     flushAt=std::chrono::steady_clock::now();}
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
-            consume(f);f.flush();if(!f)error=true;
+            consume(f);finishSessions(true);f.flush();if(!f)error=true;
         });
         return true;
     }
     // Caller must quiesce/unregister all producers before stop().
     void stop(){active=false;finish=true;if(writer.joinable())writer.join();}
     void event(LiveLane lane,LiveEvent e){if(active.load(std::memory_order_relaxed))queues[unsigned(lane)].push(e);}
+    void setSession(bool recording,bool on){
+        if(!active.load())return;
+        std::lock_guard<std::mutex> lock(sessionMutex);
+        auto &state=sessionRequested[recording?0:1];if(state==on)return;state=on;
+        sessionCommands.push_back({recording,on,os_gettime_ns(),QDateTime::currentDateTimeUtc().toString("yyyyMMdd-HHmmss-zzz'Z'"),target.load()});
+    }
     void setTarget(double ms){target=ms;}
     std::atomic<bool> streamActive{false},recordingActive{false};
     bool running()const{return active.load();}
