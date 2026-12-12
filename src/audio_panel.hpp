@@ -234,17 +234,20 @@ public:
         // explicitly confirmed by the user; never apply to a changed source.
         ready=r.canTrial()&&sourceUnchanged&&!audioBad&&!videoBad;
         restoreRoutes();if(conflict){ready=false;validated=false;}
-        suggestion=r.hasEstimate()?recommendedMs(original,r.median):original/1000000LL;
+        suggestion=r.hasEstimate()?recommendedMs(original,r.robustDelay):original/1000000LL;
         if(std::abs(suggestion)>950)ready=false;
         QString result=QString("A/V RESULT: %1 | source %2 | track %3\nVideo/audio pulses: %4/%5; pairs %6; unmatched V/A %7/%8")
             .arg(finished?"COMPLETE":"STOPPED").arg(QString::fromUtf8(obs_source_get_name(target))).arg(mix+1)
             .arg(qulonglong(v.size())).arg(qulonglong(a.size())).arg(qulonglong(r.pairs))
             .arg(qulonglong(r.missingAudio)).arg(qulonglong(r.missingVideo));
         if(r.pairs) result+=QString("\nAudio minus video: %1 ms | range %2 to %3 | drift %4 ms/min")
-            .arg(r.median,0,'f',1).arg(r.minimum,0,'f',1).arg(r.maximum,0,'f',1).arg(r.drift,0,'f',2);
+            .arg(r.robustDelay,0,'f',1).arg(r.minimum,0,'f',1).arg(r.maximum,0,'f',1).arg(r.drift,0,'f',2);
         result+=QString("\nExisting offset: %1 ms | audio/video probe misses: %2/%3 | timestamp gaps A/V: %4/%5")
             .arg(double(original)/1e6,0,'f',1).arg(audioMissed.load()).arg(videoMissed.load()).arg(audioGaps).arg(videoGaps);
         if(r.pairs) {
+            result+=QString("\nRaw mean: %1 ms | median: %2 ms | estimate: %3")
+                .arg(r.mean,0,'f',2).arg(r.median,0,'f',2)
+                .arg(r.trimmedEachSide?QString("trimmed mean (%1 samples per tail, %2 retained)").arg(qulonglong(r.trimmedEachSide)).arg(qulonglong(r.pairs-2*r.trimmedEachSide)):QString("median (short measurement)"));
             result+=QString("\nP10 / P90: %1 / %2 ms | MAD: %3 ms")
                 .arg(r.p10,0,'f',1).arg(r.p90,0,'f',1).arg(r.mad,0,'f',1);
             result+="\nPulse offsets (seconds from first pair : ms):";
@@ -273,7 +276,7 @@ public:
         result+="\n"+routeNote+" Original routing restored where unchanged.";
         if(r.hasEstimate()) {
             summary->setText(QString("Audio delay: %1 ms\nOffset: %2 ms\n%3 pairs · %4")
-                .arg(r.median,0,'f',1).arg(qlonglong(suggestion)).arg(qulonglong(r.pairs))
+                .arg(r.robustDelay,0,'f',1).arg(qlonglong(suggestion)).arg(qulonglong(r.pairs))
                 .arg(validated?"Quality checks passed":"Provisional estimate"));
         } else if(v.empty())summary->setText("No video pulse detected.");
         else if(a.empty())summary->setText("No audio tone detected.");

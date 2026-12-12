@@ -4,10 +4,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <numeric>
 namespace nuyox {
 struct SyncResult {
     size_t pairs=0, missingVideo=0, missingAudio=0;
     double median=0, minimum=0, maximum=0, drift=0,p10=0,p90=0,mad=0;
+    double mean=0, robustDelay=0;
+    size_t trimmedEachSide=0;
     struct Event {double seconds,delta;};
     std::vector<Event> events;
     bool valid=false;
@@ -31,6 +34,14 @@ inline SyncResult pairPulses(const std::vector<uint64_t>& video,const std::vecto
     double n=double(d.size()),den=n*sxx-sx*sx; if(den>0) r.drift=(n*sxy-sx*sy)/den;
     std::sort(d.begin(),d.end()); r.minimum=d.front();r.maximum=d.back();
     r.median=d.size()%2?d[d.size()/2]:(d[d.size()/2-1]+d[d.size()/2])/2;
+    r.mean=std::accumulate(d.begin(),d.end(),0.0)/double(d.size());
+    // Short measurements use the median. Longer measurements average the central 80%.
+    // All original samples remain in events and in the full-range quality checks.
+    r.trimmedEachSide=d.size()/10;
+    if(r.trimmedEachSide) {
+        auto first=d.begin()+r.trimmedEachSide, last=d.end()-r.trimmedEachSide;
+        r.robustDelay=std::accumulate(first,last,0.0)/double(last-first);
+    } else r.robustDelay=r.median;
     auto percentile=[](const std::vector<double>& z,double q){
         double idx=q*(z.size()-1);auto lo=size_t(idx),hi=std::min(lo+1,z.size()-1);
         return z[lo]+(idx-lo)*(z[hi]-z[lo]);

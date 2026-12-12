@@ -46,6 +46,14 @@ int main() {
     CHECK(three.hasEstimate() && three.canTrial() && !three.valid && nuyox::recommendedMs(0,three.median)==-71);
     CHECK(!nuyox::pairPulses(v3,{}).hasEstimate());
     CHECK(!nuyox::pairPulses(v3,{1070000000ULL}).canTrial());
+    CHECK(std::abs(three.robustDelay-71)<0.001 && three.trimmedEachSide==0);
+    std::vector<uint64_t> vx,ax;
+    for(uint64_t i=0;i<20;++i){vx.push_back(1000000000ULL+i*2000000000ULL);ax.push_back(vx.back()+72000000ULL);}
+    ax[0]=vx[0]+2000000ULL;ax[1]=vx[1]+3000000ULL;ax[18]=vx[18]+180000000ULL;ax[19]=vx[19]+200000000ULL;
+    auto robust=nuyox::pairPulses(vx,ax);
+    CHECK(robust.pairs==20 && robust.trimmedEachSide==2 && std::abs(robust.robustDelay-72)<0.001);
+    CHECK(std::abs(robust.mean-72)>1 && !robust.valid && robust.events.size()==20);
+    CHECK(nuyox::recommendedMs(0,robust.robustDelay)==-72);
     nuyox::ToneDetector td;unsigned pulses=0;
     for(unsigned i=0;i<9600;++i){uint64_t event=0;float value=i<2400?0.0f:float(0.2*std::sin(6.283185307179586*i/48)); if(td.sample(value,1000000000ULL+uint64_t(i)*1000000000ULL/48000,event))++pulses;}
     CHECK(pulses==1);
