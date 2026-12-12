@@ -20,7 +20,8 @@ namespace nuyox {
 class AudioPanel {
     QComboBox *sources=nullptr;
     QLabel *label=nullptr,*summary=nullptr;
-    QPushButton *apply=nullptr;
+    QPushButton *apply=nullptr,*reloadButton=nullptr;
+    bool uiBusy=false;
     QWidget *parent=nullptr;
     obs_source_t *target=nullptr;
     size_t mix=0;
@@ -144,16 +145,17 @@ public:
         auto *hint=new QLabel("Play AV-calibration.mkv on the gaming PC, then start the test.");hint->setWordWrap(true);layout->addWidget(hint);
         sources=new QComboBox; sources->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
         auto *sourceRow=new QHBoxLayout;sourceRow->addWidget(sources,1);
-        auto *reload=new QPushButton("Refresh");sourceRow->addWidget(reload);layout->addLayout(sourceRow);
+        auto *reload=new QPushButton("Refresh");reloadButton=reload;sourceRow->addWidget(reload);layout->addLayout(sourceRow);
         summary=new QLabel("Choose the capture audio source.");summary->setWordWrap(true);layout->addWidget(summary);
         QObject::connect(reload,&QPushButton::clicked,w,[this]{ refreshSources(); });
         label=new QLabel("Audio details: not measured.");label->setWordWrap(true);details->addWidget(label);
         apply=new QPushButton("Apply recommended OBS sync offset");apply->setEnabled(false);layout->addWidget(apply);
         QObject::connect(apply,&QPushButton::clicked,w,[this]{
-            if(!ready||running||!target||sources->currentText()!=QString::fromUtf8(obs_source_get_name(target))||!sourceProblem().isEmpty()||obs_source_get_sync_offset(target)!=original
+            if(uiBusy||!ready||running||!target||sources->currentText()!=QString::fromUtf8(obs_source_get_name(target))||!sourceProblem().isEmpty()||obs_source_get_sync_offset(target)!=original
                ||obs_frontend_streaming_active()||obs_frontend_recording_active()) return;
             if(QMessageBox::question(parent,"Apply offset",
                 QString("Set %1 to %2 ms? Re-test to verify.").arg(QString::fromUtf8(obs_source_get_name(target))).arg(qlonglong(suggestion)))!=QMessageBox::Yes) return;
+            if(uiBusy||!ready||!target||!sourceProblem().isEmpty()||obs_source_get_sync_offset(target)!=original)return;
             obs_source_set_sync_offset(target,suggestion*1000000LL);
             ready=false;apply->setEnabled(false);
             summary->setText(QString("Applied %1 ms. Re-test to verify.").arg(qlonglong(suggestion)));
@@ -163,12 +165,13 @@ public:
         QObject::connect(sources,&QComboBox::currentTextChanged,w,[this]{if(!running){ready=false;apply->setEnabled(false);summary->setText("Ready — start audio calibration.");}});
         refreshSources();
     }
+    void setBusy(bool busy){uiBusy=busy;if(sources)sources->setEnabled(!busy);if(reloadButton)reloadButton->setEnabled(!busy);if(apply)apply->setEnabled(!busy&&ready);}
     void refreshSources() {
-        if(running)return;
+        if(running||uiBusy)return;
         auto old=sources->currentText();sources->clear();obs_enum_sources(list,sources);
         int i=sources->findText(old);if(i>=0)sources->setCurrentIndex(i);
     }
-    bool begin(uint64_t warm,uint64_t end,double interval) {
+    bool begin(uint64_t &warm,double interval) {
         stop(false); if(target) {obs_source_release(target);target=nullptr;}
         ready=false;complete=false;apply->setEnabled(false);
         target=obs_get_source_by_name(sources->currentText().toUtf8().constData());
@@ -177,6 +180,9 @@ public:
         conflict=false;
         if(!prepareTrack()){label->setText(summary->text());return false;}
         original=obs_source_get_sync_offset(target);
+        // Start the entire warm-up and measurement after routing confirmation.
+        warm=os_gettime_ns()+10000000000ULL;
+        const auto end=warm+120000000000ULL;
         {std::scoped_lock lock(audioMutex,videoMutex);v.clear();a.clear();v.reserve(256);a.reserve(256);tone={};bright=videoSeen=audioBad=videoBad=false;lastAudio=expectedAudio=lastVideo=0;
          from=warm;until=end;frameMs=interval;audioMissed=videoMissed=audioCount=videoCount=0;audioGaps=videoGaps=0;conflict=false;}
         audio_convert_info c{};c.samples_per_sec=48000;c.format=AUDIO_FORMAT_FLOAT_PLANAR;c.speakers=SPEAKERS_MONO;
@@ -216,7 +222,7 @@ public:
         bool was=running.exchange(false);
         if(connected){obs_remove_raw_audio_callback(mix,audio,this);connected=false;}
         if(!was){restoreRoutes();return;}
-        sources->setEnabled(true);
+        sources->setEnabled(!uiBusy);
         std::scoped_lock lock(audioMutex,videoMutex);
         auto r=pairPulses(v,a,2*frameMs+10);
         complete=finished;ready=finished&&r.valid&&!audioBad&&!videoBad&&!conflict&&!audioMissed.load()&&!videoMissed.load()&&!audioGaps&&!videoGaps&&isolated()
@@ -238,22 +244,32 @@ public:
             result+="\nPulse offsets (seconds from first pair : ms):";
             for(const auto &pair:r.events)result+=QString("\n%1 : %2").arg(pair.seconds,0,'f',3).arg(pair.delta,0,'f',2);
         }
-        if(!r.valid)result+="\nPair quality failed: count, unmatched pulses, spread or drift.";
+        QStringList reasons;
+        if(r.pairs<20)reasons<<"Fewer than 20 paired pulses";
+        if(r.missingAudio>2||r.missingVideo>2)reasons<<"More than two unmatched pulses in one stream";
+        if(r.pairs&&r.maximum-r.minimum>2*frameMs+10)reasons<<QString("Delay spread %1 ms exceeds %2 ms limit").arg(r.maximum-r.minimum,0,'f',2).arg(2*frameMs+10,0,'f',2);
+        if(std::abs(r.drift)>5)reasons<<QString("Measured drift %1 ms/min exceeds 5 ms/min limit").arg(r.drift,0,'f',2);
+        if(audioMissed.load()||videoMissed.load())reasons<<"Analyzer callback misses";
+        if(audioGaps||videoGaps)reasons<<"Media timestamp discontinuities";
+        if(audioBad||videoBad)reasons<<"Invalid timestamps or overflow";
+        if(conflict)reasons<<"Source routing or offset changed";
+        if(!finished)reasons<<"Measurement stopped early";
+        if(!reasons.isEmpty())result+="\nValidation: "+reasons.join("; ");
         if(audioBad||videoBad)result+="\nNon-monotonic timestamps or event buffer overflow.";
         if(conflict)result+="\nAudio routing or offset changed during measurement.";
         if(audioMissed.load()||videoMissed.load()||audioGaps||videoGaps)result+="\nProbe/timestamp continuity failed.";
         if(ready) result+=QString("\nSuggested absolute offset: %1 ms. Verify after apply.").arg(qlonglong(suggestion));
-        else result+="\nNo recommendation: incomplete, unstable or contaminated measurement.";
+        else {result+="\nOffset not validated; automatic Apply disabled.";if(r.pairs)result+=QString(" Unvalidated median-based candidate: %1 ms.").arg(qlonglong(suggestion));}
         result+=QString("\nVideo resolution ~%1 ms/frame; tone window 5 ms. Player A/V bias unknown.").arg(frameMs,0,'f',2);
         result+="\n"+routeNote+" Original routing restored where unchanged.";
         if(ready)summary->setText(QString("Audio residual: %1 ms | Suggested offset: %2 ms").arg(r.median,0,'f',1).arg(qlonglong(suggestion)));
         else if(!finished)summary->setText("Stopped. You can start again.");
         else if(v.empty())summary->setText("No video pulses. Play the calibration clip fullscreen and retry.");
         else if(a.empty())summary->setText("No audio tone. Check selected source and signal level, then retry.");
-        else if(audioMissed.load()||videoMissed.load()||audioGaps||videoGaps)summary->setText("Measurement continuity failed. See Details; retry.");
+        else if(audioMissed.load()||videoMissed.load()||audioGaps||videoGaps)summary->setText(QString("Measured delay: %1 ms. Analyzer continuity failed; offset not validated.").arg(r.median,0,'f',1));
         else if(!r.valid&&r.pairs)summary->setText(QString("Audio delay median %1 ms, but unstable. No offset applied.").arg(r.median,0,'f',1));
         else summary->setText("No reliable offset. Open Details for the measurement report; retry.");
-        if(label)label->setText(result);if(apply)apply->setEnabled(ready);
+        if(label)label->setText(result);if(apply)apply->setEnabled(ready&&!uiBusy);
     }
     void reset(){stop(false);ready=false;apply->setEnabled(false);summary->setText("Ready — start audio calibration.");label->setText("Audio details: not measured.");}
     QString report() const {return label?label->text():QString();}

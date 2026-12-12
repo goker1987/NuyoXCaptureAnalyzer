@@ -29,7 +29,7 @@
 #include "audio_panel.hpp"
 
 OBS_DECLARE_MODULE()
-MODULE_EXPORT const char *obs_module_description(void) { return "NuyoX Capture Analyzer v0.1.2"; }
+MODULE_EXPORT const char *obs_module_description(void) { return "NuyoX Capture Analyzer v0.1.3"; }
 namespace {
 struct Probe {
     nuyox::Timing media, arrival;
@@ -57,6 +57,16 @@ nuyox::AudioPanel audioPanel;
 bool avMode=false;
 unsigned captureConfigured=120;
 QSpinBox *captureRate=nullptr;
+QPointer<QWidget> dock;
+QPushButton *startVideo=nullptr,*startLive=nullptr,*startAudio=nullptr,*stopButton=nullptr,*resetButton=nullptr;
+bool preparing=false;
+void controls(bool busy,bool setup=false) {
+    if(!dock||!startVideo)return;
+    startVideo->setEnabled(!busy);startLive->setEnabled(!busy);startAudio->setEnabled(!busy);
+    stopButton->setEnabled(busy&&!setup);resetButton->setEnabled(!setup);
+    expectedStep->setEnabled(!busy);captureRate->setEnabled(!busy);
+    audioPanel.setBusy(busy);
+}
 struct Seen { uint64_t serial; bool ambiguous; };
 std::unordered_map<uint32_t,Seen> seen;
 std::deque<std::pair<uint32_t,uint64_t>> order;
@@ -92,7 +102,7 @@ std::optional<uint32_t> inputMarker(const obs_source_frame *f) {
 uint64_t beginNs=0, warmUntil=0;
 uint32_t lagStart=0;
 bool connected=false, calibration=false;
-QPointer<QWidget> dock;
+
 QLabel *status=nullptr,*inLabel=nullptr,*outLabel=nullptr,*detail=nullptr;
 constexpr auto dockId="nuyox-capture-analyzer";
 void record(Probe &p,uint64_t ts,uint64_t now) {
@@ -151,12 +161,15 @@ void stop(bool finished=false) {
     if(measuring.exchange(false)) { endNs=os_gettime_ns(); lagEnd=obs_get_lagged_frames(); }
     if(connected) { obs_remove_raw_video_callback(raw,nullptr); connected=false; }
     audioPanel.stop(finished);
+    controls(false);
 }
 void start(bool timed,bool av=false) {
+    if(preparing||measuring)return;
     stop();
+    preparing=true;controls(true,true);
     avMode=av;
     obs_video_info vi{};
-    if(!obs_get_video_info(&vi)) { status->setText("OBS video unavailable"); return; }
+    if(!obs_get_video_info(&vi)||!vi.fps_num||!vi.fps_den) { status->setText("OBS video unavailable"); preparing=false;controls(false);return; }
     {
         std::lock_guard<std::mutex> lock(mx);
         input={}; output={}; skipped=0; calibration=timed;
@@ -169,9 +182,10 @@ void start(bool timed,bool av=false) {
     video_scale_info conv{};
     conv.format=VIDEO_FORMAT_I420; conv.width=160; conv.height=90;
     conv.colorspace=VIDEO_CS_DEFAULT; conv.range=VIDEO_RANGE_DEFAULT;
-    if(av&&!audioPanel.begin(warmUntil,warmUntil+120000000000ULL,vi.fps_num?1000.0*vi.fps_den/vi.fps_num:0)) {hasRun=false;status->setText("Audio calibration not started");progress->setValue(0);return;}
+    if(av&&!audioPanel.begin(warmUntil,1000.0*vi.fps_den/vi.fps_num)) {hasRun=false;status->setText("Audio calibration not started");progress->setValue(0);preparing=false;controls(false);return;}
+    if(av){beginNs=warmUntil-10000000000ULL;lagStart=obs_get_lagged_frames();}
     obs_add_raw_video_callback(&conv,raw,nullptr); connected=true;
-    measuring=true;
+    measuring=true;preparing=false;controls(true);
     progress->setValue(0);status->setText(timed?"Preparing test…":"Live analysis");
 }
 QString metrics(const Probe &p) {
@@ -185,7 +199,7 @@ QString metrics(const Probe &p) {
         .arg(p.arrival.maximum,0,'f',3).arg(qulonglong(p.media.discontinuities));
 }
 void refresh() {
-    if(!dock) return;
+    if(!dock||preparing) return;
     auto now=os_gettime_ns();
     if(measuring&&avMode) audioPanel.tick();
     if(measuring&&calibration)progress->setValue(now<warmUntil?0:int(std::min<uint64_t>(120,(now-warmUntil)/1000000000ULL)));
@@ -283,7 +297,7 @@ bool obs_module_load(void) {
     obs_register_source(&info);
     auto *w=new QWidget; dock=w;
     auto *layout=new QVBoxLayout(w);layout->setContentsMargins(8,8,8,8);layout->setSpacing(6);
-    auto *head=new QLabel("NuyoX Capture Analyzer  |  0.1.2");head->setStyleSheet("font-weight:600;");layout->addWidget(head);
+    auto *head=new QLabel("NuyoX Capture Analyzer  |  0.1.3");head->setStyleSheet("font-weight:600;");layout->addWidget(head);
     status=new QLabel("Ready");status->setWordWrap(true);layout->addWidget(status);
     progress=new QProgressBar;progress->setRange(0,120);progress->setValue(0);progress->setFormat("%v / 120 s");layout->addWidget(progress);
     tabs=new QTabWidget;layout->addWidget(tabs);
@@ -307,6 +321,7 @@ bool obs_module_load(void) {
     audioPanel.attach(audioTab,audioLayout,dl);
     auto *av=new QPushButton("Start 2-minute audio test");audioLayout->addWidget(av);audioLayout->addStretch();
     auto *bottom=new QHBoxLayout;auto *end=new QPushButton("Stop");auto *reset=new QPushButton("Reset");auto *copy=new QPushButton("Copy report");bottom->addWidget(end);bottom->addWidget(reset);bottom->addWidget(copy);layout->addLayout(bottom);
+    startVideo=cal;startLive=live;startAudio=av;stopButton=end;resetButton=reset;controls(false);
     QObject::connect(av,&QPushButton::clicked,w,[]{start(true,true);});
     QObject::connect(live,&QPushButton::clicked,w,[]{start(false);});
     QObject::connect(cal,&QPushButton::clicked,w,[]{start(true);});
