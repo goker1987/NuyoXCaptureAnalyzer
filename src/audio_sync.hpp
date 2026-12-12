@@ -11,6 +11,8 @@ struct SyncResult {
     struct Event {double seconds,delta;};
     std::vector<Event> events;
     bool valid=false;
+    bool hasEstimate() const { return pairs>0; }
+    bool canTrial() const { return pairs>=3; }
 };
 inline SyncResult pairPulses(const std::vector<uint64_t>& video,const std::vector<uint64_t>& audio,double spread=40) {
     SyncResult r; std::vector<double> d,x;

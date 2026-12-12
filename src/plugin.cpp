@@ -29,7 +29,7 @@
 #include "audio_panel.hpp"
 
 OBS_DECLARE_MODULE()
-MODULE_EXPORT const char *obs_module_description(void) { return "NuyoX Capture Analyzer v0.1.3"; }
+MODULE_EXPORT const char *obs_module_description(void) { return "NuyoX Capture Analyzer v0.1.4"; }
 namespace {
 struct Probe {
     nuyox::Timing media, arrival;
@@ -297,7 +297,7 @@ bool obs_module_load(void) {
     obs_register_source(&info);
     auto *w=new QWidget; dock=w;
     auto *layout=new QVBoxLayout(w);layout->setContentsMargins(8,8,8,8);layout->setSpacing(6);
-    auto *head=new QLabel("NuyoX Capture Analyzer  |  0.1.3");head->setStyleSheet("font-weight:600;");layout->addWidget(head);
+    auto *head=new QLabel("NuyoX Capture Analyzer  |  0.1.4");head->setStyleSheet("font-weight:600;");layout->addWidget(head);
     status=new QLabel("Ready");status->setWordWrap(true);layout->addWidget(status);
     progress=new QProgressBar;progress->setRange(0,120);progress->setValue(0);progress->setFormat("%v / 120 s");layout->addWidget(progress);
     tabs=new QTabWidget;layout->addWidget(tabs);

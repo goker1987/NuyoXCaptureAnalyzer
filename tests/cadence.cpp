@@ -41,6 +41,11 @@ int main() {
     a.front()=v.front()-9000000ULL;
     auto unstable=nuyox::pairPulses(v,a);
     CHECK(!unstable.valid && unstable.pairs==50 && unstable.minimum<0);
+    std::vector<uint64_t> v3{1000000000ULL,3000000000ULL,5000000000ULL},a3{1070000000ULL,3072000000ULL,5071000000ULL};
+    auto three=nuyox::pairPulses(v3,a3);
+    CHECK(three.hasEstimate() && three.canTrial() && !three.valid && nuyox::recommendedMs(0,three.median)==-71);
+    CHECK(!nuyox::pairPulses(v3,{}).hasEstimate());
+    CHECK(!nuyox::pairPulses(v3,{1070000000ULL}).canTrial());
     nuyox::ToneDetector td;unsigned pulses=0;
     for(unsigned i=0;i<9600;++i){uint64_t event=0;float value=i<2400?0.0f:float(0.2*std::sin(6.283185307179586*i/48)); if(td.sample(value,1000000000ULL+uint64_t(i)*1000000000ULL/48000,event))++pulses;}
     CHECK(pulses==1);
