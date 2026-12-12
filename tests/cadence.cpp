@@ -36,8 +36,16 @@ int main() {
     CHECK(nuyox::recommendedMs(0,sr.median)==-72);
     CHECK(nuyox::recommendedMs(-50000000,22)==-72);
     a.resize(3);CHECK(!nuyox::pairPulses(v,a).valid);
+    CHECK(sr.events.size()==50 && sr.mad<0.001 && std::abs(sr.p90-72)<0.001);
+    a.clear();for(auto ts:v)a.push_back(ts+72000000ULL);
+    a.front()=v.front()-9000000ULL;
+    auto unstable=nuyox::pairPulses(v,a);
+    CHECK(!unstable.valid && unstable.pairs==50 && unstable.minimum<0);
     nuyox::ToneDetector td;unsigned pulses=0;
-    for(unsigned i=0;i<4800;++i){uint64_t event=0; if(td.sample(float(0.2*std::sin(6.283185307179586*i/48)),1000000000ULL+i*1000000000ULL/48000,event))++pulses;}
+    for(unsigned i=0;i<9600;++i){uint64_t event=0;float value=i<2400?0.0f:float(0.2*std::sin(6.283185307179586*i/48)); if(td.sample(value,1000000000ULL+uint64_t(i)*1000000000ULL/48000,event))++pulses;}
     CHECK(pulses==1);
+    nuyox::ToneDetector partial;unsigned falsePulses=0;
+    for(unsigned i=0;i<4800;++i){uint64_t event=0;if(partial.sample(float(0.2*std::sin(6.283185307179586*i/48)),1000000000ULL+uint64_t(i)*1000000000ULL/48000,event))++falsePulses;}
+    CHECK(falsePulses==0);
     std::cout << "Cadence core tests passed\n";
 }

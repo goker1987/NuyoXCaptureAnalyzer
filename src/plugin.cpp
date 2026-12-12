@@ -29,7 +29,7 @@
 #include "audio_panel.hpp"
 
 OBS_DECLARE_MODULE()
-MODULE_EXPORT const char *obs_module_description(void) { return "NuyoX Capture Analyzer v0.1.1"; }
+MODULE_EXPORT const char *obs_module_description(void) { return "NuyoX Capture Analyzer v0.1.2"; }
 namespace {
 struct Probe {
     nuyox::Timing media, arrival;
@@ -101,11 +101,11 @@ void record(Probe &p,uint64_t ts,uint64_t now) {
 void raw(void *,video_data *f) {
     if(!measuring.load(std::memory_order_relaxed)||!f) return;
     auto now=os_gettime_ns();
+    if(avMode) audioPanel.video(now,f->timestamp,f->data[0],f->linesize[0]);
     std::unique_lock<std::mutex> lock(mx,std::try_to_lock);
     if(!lock) { ++skipped; return; }
     if(!measuring || now<warmUntil || (calibration && now>=warmUntil+120000000000ULL)) return;
     record(output,f->timestamp,now);
-    if(avMode) audioPanel.video(now,f->timestamp,f->data[0],f->linesize[0]);
     if(markerMode && f->data[0] && f->linesize[0]>=160) {
         auto id=nuyox::decode([&](unsigned x,unsigned y) {
             return int(f->data[0][((2*y+1)*90/16)*f->linesize[0]+(2*x+1)*160/16]);
@@ -283,7 +283,7 @@ bool obs_module_load(void) {
     obs_register_source(&info);
     auto *w=new QWidget; dock=w;
     auto *layout=new QVBoxLayout(w);layout->setContentsMargins(8,8,8,8);layout->setSpacing(6);
-    auto *head=new QLabel("NuyoX Capture Analyzer  |  0.1.1");head->setStyleSheet("font-weight:600;");layout->addWidget(head);
+    auto *head=new QLabel("NuyoX Capture Analyzer  |  0.1.2");head->setStyleSheet("font-weight:600;");layout->addWidget(head);
     status=new QLabel("Ready");status->setWordWrap(true);layout->addWidget(status);
     progress=new QProgressBar;progress->setRange(0,120);progress->setValue(0);progress->setFormat("%v / 120 s");layout->addWidget(progress);
     tabs=new QTabWidget;layout->addWidget(tabs);

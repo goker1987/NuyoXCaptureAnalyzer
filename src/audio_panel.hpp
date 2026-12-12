@@ -27,10 +27,11 @@ class AudioPanel {
     int64_t original=0,suggestion=0;
     bool connected=false,conflict=false,ready=false,complete=false;
     std::atomic<bool> running{false};
-    std::mutex mutex;
-    std::atomic<unsigned> missed{0};
-    uint64_t from=0,until=0,lastAudio=0;
-    bool bright=false,bad=false;
+    std::mutex audioMutex,videoMutex;
+    std::atomic<unsigned> audioMissed{0},videoMissed{0},audioCount{0},videoCount{0};
+    uint64_t from=0,until=0,lastAudio=0,expectedAudio=0,lastVideo=0;
+    bool bright=false,videoSeen=false,audioBad=false,videoBad=false;
+    unsigned audioGaps=0,videoGaps=0;
     ToneDetector tone;
     std::vector<uint64_t> v,a;
     double frameMs=0;
@@ -116,16 +117,24 @@ class AudioPanel {
         auto &s=*static_cast<AudioPanel*>(ctx);
         if(!s.running||!data||!data->data[0]) return;
         auto now=os_gettime_ns();
-        std::unique_lock<std::mutex> lock(s.mutex,std::try_to_lock);
-        if(!lock) { ++s.missed; return; }
-        if(!s.running||now<s.from||now>=s.until) return;
-        if(s.lastAudio&&data->timestamp<=s.lastAudio) { s.bad=true; return; }
+        std::unique_lock<std::mutex> lock(s.audioMutex,std::try_to_lock);
+        if(!lock) { if(s.running)++s.audioMissed; return; }
+        if(!s.running||now>=s.until) return;
+        if(s.lastAudio&&data->timestamp<=s.lastAudio) { s.audioBad=true; return; }
+        if(s.expectedAudio&&std::abs(double(data->timestamp)-double(s.expectedAudio))>2000000.0) {
+            if(now>=s.from)++s.audioGaps;
+            s.tone={}; // never join PCM samples across a timestamp gap
+        }
         s.lastAudio=data->timestamp;
+        s.expectedAudio=data->timestamp+uint64_t(data->frames)*1000000000ULL/48000;
         auto *pcm=reinterpret_cast<const float*>(data->data[0]);
         for(unsigned i=0;i<data->frames;++i) {
             uint64_t event=0;
             if(s.tone.sample(pcm[i],data->timestamp+uint64_t(i)*1000000000ULL/48000,event)) {
-                if(s.a.size()<256) s.a.push_back(event); else s.bad=true;
+                if(now>=s.from) {
+                    if(s.a.size()<256) {s.a.push_back(event);s.audioCount.store(unsigned(s.a.size()),std::memory_order_relaxed);}
+                    else s.audioBad=true;
+                }
             }
         }
     }
@@ -168,8 +177,8 @@ public:
         conflict=false;
         if(!prepareTrack()){label->setText(summary->text());return false;}
         original=obs_source_get_sync_offset(target);
-        {std::lock_guard<std::mutex> lock(mutex);v.clear();a.clear();tone={};bright=bad=false;lastAudio=0;
-         from=warm;until=end;frameMs=interval;missed=0;conflict=false;}
+        {std::scoped_lock lock(audioMutex,videoMutex);v.clear();a.clear();v.reserve(256);a.reserve(256);tone={};bright=videoSeen=audioBad=videoBad=false;lastAudio=expectedAudio=lastVideo=0;
+         from=warm;until=end;frameMs=interval;audioMissed=videoMissed=audioCount=videoCount=0;audioGaps=videoGaps=0;conflict=false;}
         audio_convert_info c{};c.samples_per_sec=48000;c.format=AUDIO_FORMAT_FLOAT_PLANAR;c.speakers=SPEAKERS_MONO;
         obs_add_raw_audio_callback(mix,&c,audio,this);connected=true;running=true;
         sources->setEnabled(false);summary->setText("Calibrating — detecting video and audio pulses.");
@@ -179,20 +188,26 @@ public:
     }
     void video(uint64_t now,uint64_t ts,const uint8_t *plane,uint32_t stride) {
         if(!running||!plane||stride<160) return;
-        std::unique_lock<std::mutex> lock(mutex,std::try_to_lock);
-        if(!lock) {++missed;return;}
-        if(!running||now<from||now>=until) return;
+        std::unique_lock<std::mutex> lock(videoMutex,std::try_to_lock);
+        if(!lock) {if(running)++videoMissed;return;}
+        if(!running||now>=until) return;
+        if(lastVideo&&ts<=lastVideo)videoBad=true;
+        if(lastVideo&&double(ts)-double(lastVideo)>1.5*frameMs*1e6&&now>=from)++videoGaps;
+        lastVideo=ts;
         unsigned sum=0;
         for(unsigned y=40;y<50;++y)for(unsigned x=74;x<86;++x)sum+=plane[y*stride+x];
         bool on=sum/120>150;
-        if(on&&!bright) {if(v.size()<256)v.push_back(ts);else bad=true;}
-        bright=on;
+        if(videoSeen&&on&&!bright&&now>=from) {
+            if(v.size()<256){v.push_back(ts);videoCount.store(unsigned(v.size()),std::memory_order_relaxed);}
+            else videoBad=true;
+        }
+        bright=on;videoSeen=true;
     }
     void tick() {
         if(!running) return;
         if(!isolated()||obs_source_get_sync_offset(target)!=original) conflict=true;
         for(const auto &r:routes)if(obs_source_get_audio_mixers(r.source)!=r.temporary)conflict=true;
-        size_t nv,na; {std::lock_guard<std::mutex> lock(mutex);nv=v.size();na=a.size();}
+        const auto nv=videoCount.load(std::memory_order_relaxed),na=audioCount.load(std::memory_order_relaxed);
         summary->setText(QString("Calibrating · Video %1 / Audio %2 pulses").arg(qulonglong(nv)).arg(qulonglong(na)));
         label->setText(QString("Measuring %1 | Track %2 | video pulses %3 | audio pulses %4")
             .arg(QString::fromUtf8(obs_source_get_name(target))).arg(mix+1).arg(qulonglong(nv)).arg(qulonglong(na)));
@@ -202,9 +217,9 @@ public:
         if(connected){obs_remove_raw_audio_callback(mix,audio,this);connected=false;}
         if(!was){restoreRoutes();return;}
         sources->setEnabled(true);
-        std::lock_guard<std::mutex> lock(mutex);
+        std::scoped_lock lock(audioMutex,videoMutex);
         auto r=pairPulses(v,a,2*frameMs+10);
-        complete=finished;ready=finished&&r.valid&&!bad&&!conflict&&!missed.load()&&isolated()
+        complete=finished;ready=finished&&r.valid&&!audioBad&&!videoBad&&!conflict&&!audioMissed.load()&&!videoMissed.load()&&!audioGaps&&!videoGaps&&isolated()
               &&obs_source_get_sync_offset(target)==original;
         restoreRoutes();if(conflict)ready=false;
         suggestion=recommendedMs(original,r.median);
@@ -215,7 +230,18 @@ public:
             .arg(qulonglong(r.missingAudio)).arg(qulonglong(r.missingVideo));
         if(r.pairs) result+=QString("\nAudio minus video: %1 ms | range %2 to %3 | drift %4 ms/min")
             .arg(r.median,0,'f',1).arg(r.minimum,0,'f',1).arg(r.maximum,0,'f',1).arg(r.drift,0,'f',2);
-        result+=QString("\nExisting offset: %1 ms | missed probes: %2").arg(double(original)/1e6,0,'f',1).arg(missed.load());
+        result+=QString("\nExisting offset: %1 ms | audio/video probe misses: %2/%3 | timestamp gaps A/V: %4/%5")
+            .arg(double(original)/1e6,0,'f',1).arg(audioMissed.load()).arg(videoMissed.load()).arg(audioGaps).arg(videoGaps);
+        if(r.pairs) {
+            result+=QString("\nP10 / P90: %1 / %2 ms | MAD: %3 ms")
+                .arg(r.p10,0,'f',1).arg(r.p90,0,'f',1).arg(r.mad,0,'f',1);
+            result+="\nPulse offsets (seconds from first pair : ms):";
+            for(const auto &pair:r.events)result+=QString("\n%1 : %2").arg(pair.seconds,0,'f',3).arg(pair.delta,0,'f',2);
+        }
+        if(!r.valid)result+="\nPair quality failed: count, unmatched pulses, spread or drift.";
+        if(audioBad||videoBad)result+="\nNon-monotonic timestamps or event buffer overflow.";
+        if(conflict)result+="\nAudio routing or offset changed during measurement.";
+        if(audioMissed.load()||videoMissed.load()||audioGaps||videoGaps)result+="\nProbe/timestamp continuity failed.";
         if(ready) result+=QString("\nSuggested absolute offset: %1 ms. Verify after apply.").arg(qlonglong(suggestion));
         else result+="\nNo recommendation: incomplete, unstable or contaminated measurement.";
         result+=QString("\nVideo resolution ~%1 ms/frame; tone window 5 ms. Player A/V bias unknown.").arg(frameMs,0,'f',2);
@@ -224,6 +250,8 @@ public:
         else if(!finished)summary->setText("Stopped. You can start again.");
         else if(v.empty())summary->setText("No video pulses. Play the calibration clip fullscreen and retry.");
         else if(a.empty())summary->setText("No audio tone. Check selected source and signal level, then retry.");
+        else if(audioMissed.load()||videoMissed.load()||audioGaps||videoGaps)summary->setText("Measurement continuity failed. See Details; retry.");
+        else if(!r.valid&&r.pairs)summary->setText(QString("Audio delay median %1 ms, but unstable. No offset applied.").arg(r.median,0,'f',1));
         else summary->setText("No reliable offset. Open Details for the measurement report; retry.");
         if(label)label->setText(result);if(apply)apply->setEnabled(ready);
     }
