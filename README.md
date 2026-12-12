@@ -4,14 +4,14 @@ Windows x64 native OBS plugin for diagnosing irregular 60 FPS motion cadence and
 
 ## v0.1.0 development baseline
 
-- Passive input timing filter for asynchronous capture sources.
+- Passive selected-source timing filter for asynchronous sources (after OBS frame selection).
 - Raw OBS output timing probe and sampled luma repetition indicator.
 - Separate source timestamp and monotonic callback arrival measurements.
 - Live view and 120-second single-configuration measurement (10-second warm-up).
 - No automatic OBS settings changes.
 - Cadence step engine and synthetic tests: a 120→60 stream may have steps 3/1 without duplicates.
 
-The input/output probes do **not** yet establish exact frame identity across the OBS compositor. The step engine is not connected to real frame IDs until the reference pattern decoder is implemented. Sampled luma repetition is an indicator, not a verified duplicate or cadence error. Source callbacks expose frames observed at the filter, not the electrical HDMI frequency. Callback timestamps and OBS media timestamps may use different clock domains.
+The reference grid provides CRC-validated frame IDs at the selected-source and raw output probes; the filter is after OBS frame selection, not a direct capture arrival tap. Sampled luma repetition is an indicator, not a verified duplicate or cadence error. Source callbacks expose frames selected by OBS, not raw capture arrival or electrical HDMI frequency. Callback timestamps and OBS media timestamps may use different clock domains.
 
 ## Build
 

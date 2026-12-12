@@ -16,6 +16,9 @@
 #include "measurement.hpp"
 #include "marker.hpp"
 #include <QCheckBox>
+#include <QSpinBox>
+#include <QClipboard>
+#include <QApplication>
 #include <unordered_map>
 #include <deque>
 
@@ -36,6 +39,12 @@ std::atomic<unsigned> filters{0};
 std::atomic<uint64_t> skipped{0};
 std::atomic<bool> markerMode{false};
 QCheckBox *markerCheck=nullptr;
+QSpinBox *expectedStep=nullptr;
+QLabel *resultLabel=nullptr;
+unsigned expected=2;
+uint32_t lagEnd=0;
+uint64_t endNs=0;
+bool hasRun=false;
 struct Seen { uint64_t serial; bool ambiguous; };
 std::unordered_map<uint32_t,Seen> seen;
 std::deque<std::pair<uint32_t,uint64_t>> order;
@@ -82,7 +91,7 @@ void raw(void *,video_data *f) {
     auto now=os_gettime_ns();
     std::unique_lock<std::mutex> lock(mx,std::try_to_lock);
     if(!lock) { ++skipped; return; }
-    if(!measuring || now<warmUntil) return;
+    if(!measuring || now<warmUntil || (calibration && now>=warmUntil+120000000000ULL)) return;
     record(output,f->timestamp,now);
     if(markerMode && f->data[0] && f->linesize[0]>=160) {
         auto id=nuyox::decode([&](unsigned x,unsigned y) {
@@ -114,7 +123,7 @@ obs_source_frame *filterVideo(void *,obs_source_frame *f) {
     auto now=os_gettime_ns();
     std::unique_lock<std::mutex> lock(mx,std::try_to_lock);
     if(!lock) { ++skipped; return f; }
-    if(measuring && now>=warmUntil) {
+    if(measuring && now>=warmUntil && (!calibration || now<warmUntil+120000000000ULL)) {
         record(input,f->timestamp,now);
         if(markerMode) {
             auto id=inputMarker(f);
@@ -125,7 +134,7 @@ obs_source_frame *filterVideo(void *,obs_source_frame *f) {
     return f;
 }
 void stop() {
-    measuring=false;
+    if(measuring.exchange(false)) { endNs=os_gettime_ns(); lagEnd=obs_get_lagged_frames(); }
     if(connected) { obs_remove_raw_video_callback(raw,nullptr); connected=false; }
 }
 void start(bool timed) {
@@ -135,6 +144,7 @@ void start(bool timed) {
     {
         std::lock_guard<std::mutex> lock(mx);
         input={}; output={}; skipped=0; calibration=timed;
+        expected=unsigned(expectedStep->value()); hasRun=true; endNs=0; lagEnd=0;
         markerMode=markerCheck->isChecked(); seen.clear(); order.clear(); selected={};
         matched=unmatched=ambiguous=0;
         beginNs=os_gettime_ns(); warmUntil=beginNs+(timed?10000000000ULL:0);
@@ -170,7 +180,7 @@ void refresh() {
     { std::lock_guard<std::mutex> lock(mx); a=input; b=output; sel=selected; ok=matched; miss=unmatched; amb=ambiguous; }
     inLabel->setText(filters==1?metrics(a):"Add exactly one NuyoX Input Timing filter to an async capture source.");
     outLabel->setText(metrics(b));
-    const auto lag=obs_get_lagged_frames();
+    const auto lag=measuring?obs_get_lagged_frames():lagEnd;
     QString report=QString("Sampled luma repeats: %1 / %2 (not verified duplicates)\n"
                            "OBS lagged frames: %3 | analyzer lock misses: %4\n"
                            "Audio calibration: not implemented")
@@ -183,10 +193,10 @@ void refresh() {
                 h+=QString("  +%1: %2").arg(i==9?QString("9+"):QString::number(i)).arg(qulonglong(s.steps[i]));
             return h.isEmpty()?QString("N/A"):h;
         };
-        report+=QString("\n\nReference IDs decoded: input %1/%2 | output %3/%4"
-                        "\nInput ID steps: %5\nOutput ID steps: %6"
-                        "\nMatched input frame positions: %7 | unmatched: %8 | ambiguous: %9"
-                        "\nOBS source selection steps: %10")
+        report+=QString("\n\nReference IDs decoded: selected %1/%2 | output %3/%4"
+                        "\nSelected source ID steps: %5\nOutput ID steps: %6"
+                        "\nMatched selected frame IDs: %7 | unmatched: %8 | ambiguous: %9"
+                        "\nSelected-callback index steps: %10 (not capture arrival steps)")
             .arg(qulonglong(a.markers.decoded)).arg(qulonglong(a.media.count))
             .arg(qulonglong(b.markers.decoded)).arg(qulonglong(b.media.count))
             .arg(histogram(a.markers)).arg(histogram(b.markers))
@@ -194,6 +204,34 @@ void refresh() {
         if(skipped.load() || filters!=1) report+="\nWARNING: incomplete probe data; do not treat steps as conclusive.";
     }
     detail->setText(report);
+    if(!hasRun) { resultLabel->setText("RESULT: No measurement yet."); return; }
+    if(measuring && now<warmUntil) { resultLabel->setText("RESULT: Warming up."); return; }
+    if(!a.media.valid || !b.media.valid) {
+        resultLabel->setText("RESULT: INCOMPLETE — selected source or output data missing.");
+        return;
+    }
+    const auto lagged=lag>=lagStart?lag-lagStart:0;
+    QString result=QString("RESULT: %1\n")
+        .arg(measuring?"PROVISIONAL (measuring)":(calibration&&endNs>=warmUntil+120000000000ULL?"COMPLETE":"STOPPED"));
+    result+=QString("OBS timing: %1 | render lag: %2 | probe misses: %3\n")
+        .arg(a.media.discontinuities||b.media.discontinuities?"timestamp discontinuities":"no non-monotonic timestamps observed")
+        .arg(qulonglong(lagged)).arg(qulonglong(skipped.load()));
+    result+=QString("Output callback jitter: %1 ms (not content cadence).\n")
+        .arg(b.arrival.jitter(),0,'f',4);
+    if(!markerMode) result+="Motion cadence: NOT VERIFIED — enable reference ID mode. Sparse luma repeats cannot confirm duplicate frames.";
+    else {
+        uint64_t total=0;
+        for(auto n:b.markers.steps) total+=n;
+        uint64_t bad=total-b.markers.steps[expected];
+        if(!total) result+="Reference cadence: N/A — no consecutive valid IDs.";
+        else result+=QString("Reference cadence: %1/%2 steps differ from expected +%3 (%4%).")
+            .arg(qulonglong(bad)).arg(qulonglong(total)).arg(expected).arg(100.0*bad/total,0,'f',3);
+        if(a.markers.invalid||b.markers.invalid||a.markers.gaps||b.markers.gaps||skipped.load()||filters!=1)
+            result+="\nCoverage warning: decoding failures, resets or missing observations; result is incomplete.";
+        result+="\nReference IDs are generated by the test pattern, not HDMI clock measurements.";
+    }
+    result+="\nTrue pre-selection capture rate: N/A (OBS filter runs after frame selection).";
+    resultLabel->setText(result);
 }
 void onEvent(enum obs_frontend_event e,void *) {
     if(e==OBS_FRONTEND_EVENT_EXIT) stop();
@@ -215,12 +253,21 @@ bool obs_module_load(void) {
     auto *end=new QPushButton("Stop");
     markerCheck=new QCheckBox("Reference ID test (full-screen grid, no overlays)");
     layout->addWidget(markerCheck);
+    layout->addWidget(new QLabel("Expected reference ID step (e.g. 240 Hz generator: +2 at 120 FPS, +4 at 60 FPS)"));
+    expectedStep=new QSpinBox; expectedStep->setRange(1,8); expectedStep->setValue(2); layout->addWidget(expectedStep);
     layout->addWidget(live); layout->addWidget(cal); layout->addWidget(end);
-    layout->addWidget(new QLabel("Capture input (async filter)"));
+    layout->addWidget(new QLabel("OBS selected source frames (post-selection async filter)"));
     inLabel=new QLabel; inLabel->setWordWrap(true); layout->addWidget(inLabel);
     layout->addWidget(new QLabel("OBS raw output"));
     outLabel=new QLabel; outLabel->setWordWrap(true); layout->addWidget(outLabel);
     detail=new QLabel; detail->setWordWrap(true); layout->addWidget(detail);
+    resultLabel=new QLabel("RESULT: No measurement yet."); resultLabel->setWordWrap(true);
+    resultLabel->setStyleSheet("font-weight: 600;");
+    layout->addWidget(resultLabel);
+    auto *copy=new QPushButton("Copy measurement report"); layout->addWidget(copy);
+    QObject::connect(copy,&QPushButton::clicked,w,[]{
+        QApplication::clipboard()->setText(status->text()+"\n"+resultLabel->text()+"\nSelected source:\n"+inLabel->text()+"\nOBS output:\n"+outLabel->text()+"\n"+detail->text());
+    });
     layout->addStretch();
     QObject::connect(live,&QPushButton::clicked,w,[]{start(false);});
     QObject::connect(cal,&QPushButton::clicked,w,[]{start(true);});

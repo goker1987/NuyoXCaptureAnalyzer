@@ -6,4 +6,4 @@ Start Live Analysis or 120-second measurement. No encoder, recording or streamin
 
 Uninstall: exit OBS and remove only the nuyox-capture-analyzer folder. In case of a startup failure, use OBS safe mode or remove the folder while OBS is closed.
 
-Not implemented: actual frame-ID matching, reference signal generator, A/V calibration, automatic configuration optimization. No settings are changed by this build.
+Reference grid ID decoding is available; see docs/cadence-reference.md in the repository. The filter observes post-selection source frames. Not implemented: direct pre-selection capture probe, A/V calibration, automatic configuration optimization. No settings are changed by this build.
