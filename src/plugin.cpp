@@ -27,9 +27,11 @@
 #include <unordered_map>
 #include <deque>
 #include "render_sync_filter.hpp"
+#include "live_trace.hpp"
+#include <QFileInfo>
 
 OBS_DECLARE_MODULE()
-MODULE_EXPORT const char *obs_module_description(void) { return "NuyoX Capture Analyzer v0.2.0"; }
+MODULE_EXPORT const char *obs_module_description(void) { return "NuyoX Capture Analyzer v0.2.1"; }
 namespace {
 struct Probe {
     nuyox::Timing media, arrival;
@@ -39,6 +41,14 @@ struct Probe {
     nuyox::MarkerStats markers;
 };
 std::mutex mx;
+nuyox::LiveTrace liveTrace;
+nuyox::LiveGraph *liveGraph=nullptr;
+QLabel *liveInfo=nullptr;
+QPushButton *openLogs=nullptr;
+bool tickConnected=false;
+std::atomic<bool> liveSession{false};
+std::mutex liveSourceGate;
+void traceTick(void*,float){if(liveSession.load(std::memory_order_relaxed))liveTrace.event(nuyox::LiveLane::tick,os_gettime_ns(),obs_get_video_frame_time());}
 Probe input, output;
 std::atomic<bool> measuring{false};
 std::atomic<unsigned> filters{0};
@@ -109,6 +119,7 @@ void record(Probe &p,uint64_t ts,uint64_t now) {
 void raw(void *,video_data *f) {
     if(!measuring.load(std::memory_order_relaxed)||!f) return;
     auto now=os_gettime_ns();
+    if(liveSession.load(std::memory_order_relaxed))liveTrace.event(nuyox::LiveLane::output,now,f->timestamp);
     std::unique_lock<std::mutex> lock(mx,std::try_to_lock);
     if(!lock) { ++skipped; return; }
     if(!measuring || now<warmUntil || (calibration && now>=warmUntil+120000000000ULL)) return;
@@ -127,6 +138,7 @@ void raw(void *,video_data *f) {
         }
     }
     // Raw callback requests 160x90 I420. Compare only a sparse luma grid.
+    if(liveSession.load(std::memory_order_relaxed))return; // No image sampling in live diagnostics.
     if(!f->data[0] || f->linesize[0]<160) return;
     std::array<uint8_t,144> sample{};
     for(unsigned y=0;y<9;++y)
@@ -142,6 +154,7 @@ void destroyFilter(void *p) { --filters; delete static_cast<int*>(p); }
 obs_source_frame *filterVideo(void *,obs_source_frame *f) {
     if(!measuring.load(std::memory_order_relaxed)||!f||filters!=1) return f;
     auto now=os_gettime_ns();
+    if(liveSession.load(std::memory_order_relaxed)){std::lock_guard<std::mutex> guard(liveSourceGate);if(liveSession.load(std::memory_order_relaxed))liveTrace.event(nuyox::LiveLane::selected,now,f->timestamp);}
     std::unique_lock<std::mutex> lock(mx,std::try_to_lock);
     if(!lock) { ++skipped; return f; }
     if(measuring && now>=warmUntil && (!calibration || now<warmUntil+120000000000ULL)) {
@@ -156,7 +169,12 @@ obs_source_frame *filterVideo(void *,obs_source_frame *f) {
 }
 void stop(bool finished=false) {
     if(measuring.exchange(false)) { endNs=os_gettime_ns(); lagEnd=obs_get_lagged_frames(); }
+    liveSession=false;
     if(connected) { obs_remove_raw_video_callback(raw,nullptr); connected=false; }
+    if(tickConnected){obs_remove_tick_callback(traceTick,nullptr);tickConnected=false;}
+    // Source filter may already be executing. Quiesce it through a dedicated guard below.
+    {std::lock_guard<std::mutex> lock(liveSourceGate);}
+    liveTrace.stop();
     controls(false);
 }
 void start(bool timed) {
@@ -177,9 +195,14 @@ void start(bool timed) {
     video_scale_info conv{};
     conv.format=VIDEO_FORMAT_I420; conv.width=160; conv.height=90;
     conv.colorspace=VIDEO_CS_DEFAULT; conv.range=VIDEO_RANGE_DEFAULT;
+    if(!timed){
+        if(!liveTrace.start(1000.0*vi.fps_den/vi.fps_num,captureConfigured)){status->setText("Could not open live CSV log.");hasRun=false;preparing=false;controls(false);return;}
+        liveSession=true;obs_add_tick_callback(traceTick,nullptr);tickConnected=true;
+        if(liveGraph)liveGraph->resume();
+    }
     obs_add_raw_video_callback(&conv,raw,nullptr); connected=true;
     measuring=true;preparing=false;controls(true);
-    progress->setValue(0);status->setText(timed?"Preparing test…":"Live analysis");
+    progress->setVisible(timed);progress->setValue(0);status->setText(timed?"Preparing test…":"Live analysis · logging");
 }
 QString metrics(const Probe &p) {
     if(!p.media.valid) return QString("Awaiting frames (%1 observed)").arg(qulonglong(p.media.count));
@@ -194,6 +217,8 @@ QString metrics(const Probe &p) {
 void refresh() {
     if(!dock||preparing) return;
     auto now=os_gettime_ns();
+    if(liveInfo){liveInfo->setText(QString("CSV: %1\nQueue drops: %2 | %3\nCapture ingress / buffer depth / physical preview presentation / A-V drift: not exposed by current probes.")
+       .arg(liveTrace.filePath().isEmpty()?QString("Not started"):liveTrace.filePath()).arg(qulonglong(liveTrace.drops())).arg(liveTrace.failed()?"Log write error":liveTrace.running()?"Logging":"Idle"));if(openLogs)openLogs->setEnabled(!liveTrace.filePath().isEmpty());}
     if(measuring&&calibration)progress->setValue(now<warmUntil?0:int(std::min<uint64_t>(120,(now-warmUntil)/1000000000ULL)));
     if(measuring && calibration && now>=warmUntil+120000000000ULL) {
         stop(true); progress->setValue(120);status->setText("Measurement complete");
@@ -244,7 +269,7 @@ void refresh() {
     result+=QString("Output callback jitter: %1 ms (not content cadence).\n")
         .arg(b.arrival.jitter(),0,'f',4);
     result+=QString("Configured capture FPS (user-declared): %1\n").arg(captureConfigured);
-    if(!markerMode) result+="Motion cadence: NOT VERIFIED — enable reference ID mode. Sparse luma repeats cannot confirm duplicate frames.";
+    if(!markerMode) result+="Live timing: no image analysis. CSV records individual events. True content cadence and physical display presents are not verified.";
     else {
         uint64_t total=0;
         for(auto n:b.markers.steps) total+=n;
@@ -268,7 +293,7 @@ void refresh() {
     {
         uint64_t total=0;for(auto n:b.markers.steps)total+=n;
         QString brief=QString("%1 FPS output · %2 render lag").arg(b.media.fps(),0,'f',2).arg(qulonglong(lagged));
-        if(!markerMode)brief+="\nLive timing only — cadence not verified.";
+        if(!markerMode)brief+="\nLive timestamp and callback analysis.";
         else if(!total)brief+="\nNo reference IDs — run the full-screen generator and retry.";
         else {brief+=QString("\nCadence deviations: %1 / %2").arg(qulonglong(total-b.markers.steps[expected])).arg(qulonglong(total));if(a.markers.invalid||b.markers.invalid||a.markers.gaps||b.markers.gaps||skipped.load()||filters!=1)brief+=" · incomplete coverage";}
         videoSummary->setText(brief);
@@ -292,16 +317,20 @@ bool obs_module_load(void) {
     nuyox::registerRenderSync();
     auto *w=new QWidget; dock=w;
     auto *layout=new QVBoxLayout(w);layout->setContentsMargins(8,8,8,8);layout->setSpacing(6);
-    auto *head=new QLabel("NuyoX Capture Analyzer  |  0.2.0");head->setStyleSheet("font-weight:600;");layout->addWidget(head);
+    auto *head=new QLabel("NuyoX Capture Analyzer  |  0.2.1");head->setStyleSheet("font-weight:600;");layout->addWidget(head);
     status=new QLabel("Ready");status->setWordWrap(true);layout->addWidget(status);
     progress=new QProgressBar;progress->setRange(0,120);progress->setValue(0);progress->setFormat("%v / 120 s");layout->addWidget(progress);
     tabs=new QTabWidget;layout->addWidget(tabs);
     auto *videoTab=new QWidget;auto *videoLayout=new QVBoxLayout(videoTab);tabs->addTab(videoTab,"Video");
     auto *detailsTab=new QWidget;auto *detailsLayout=new QVBoxLayout(detailsTab);tabs->addTab(detailsTab,"Details");
-    auto *hint=new QLabel("For a cadence test, open reference-generator.html fullscreen on the gaming PC.");hint->setWordWrap(true);videoLayout->addWidget(hint);
+    auto *hint=new QLabel("Live analysis: play normally. Graphs show measured timestamps and callback pacing, not pixels or actual display presents. For optional reference cadence testing, use the generator.");hint->setWordWrap(true);videoLayout->addWidget(hint);
     videoSummary=new QLabel("Ready.");videoSummary->setWordWrap(true);videoLayout->addWidget(videoSummary);
     auto *cal=new QPushButton("Start 2-minute cadence test");videoLayout->addWidget(cal);
-    auto *live=new QPushButton("Live timing");videoLayout->addWidget(live);videoLayout->addStretch();
+    auto *live=new QPushButton("Start live analysis");videoLayout->addWidget(live);
+    auto *scroll=new QScrollArea;scroll->setWidgetResizable(true);liveGraph=new nuyox::LiveGraph(liveTrace);scroll->setWidget(liveGraph);videoLayout->addWidget(scroll,1);
+    liveInfo=new QLabel("No live session");liveInfo->setWordWrap(true);videoLayout->addWidget(liveInfo);
+    openLogs=new QPushButton("Open log folder");openLogs->setEnabled(false);videoLayout->addWidget(openLogs);
+    QObject::connect(openLogs,&QPushButton::clicked,w,[]{if(!liveTrace.filePath().isEmpty())QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(liveTrace.filePath()).absolutePath()));});
     auto *settings=new QGroupBox("Test configuration (does not change OBS)");auto *settingsLayout=new QVBoxLayout(settings);
     settingsLayout->addWidget(new QLabel("Nominal reference generator Hz"));expectedStep=new QSpinBox;expectedStep->setRange(30,500);expectedStep->setValue(240);settingsLayout->addWidget(expectedStep);
     settingsLayout->addWidget(new QLabel("Configured capture FPS"));captureRate=new QSpinBox;captureRate->setRange(1,360);captureRate->setValue(120);settingsLayout->addWidget(captureRate);detailsLayout->addWidget(settings);
@@ -317,7 +346,7 @@ bool obs_module_load(void) {
     QObject::connect(live,&QPushButton::clicked,w,[]{start(false);});
     QObject::connect(cal,&QPushButton::clicked,w,[]{start(true);});
     QObject::connect(end,&QPushButton::clicked,w,[]{stop();status->setText("Measurement stopped — result saved");});
-    QObject::connect(reset,&QPushButton::clicked,w,[]{stop();hasRun=false;{std::lock_guard<std::mutex> lock(mx);input={};output={};selected={};skipped=0;matched=unmatched=ambiguous=0;}status->setText("Ready");progress->setValue(0);});
+    QObject::connect(reset,&QPushButton::clicked,w,[]{stop();liveTrace.reset();if(liveGraph)liveGraph->clear();hasRun=false;{std::lock_guard<std::mutex> lock(mx);input={};output={};selected={};skipped=0;matched=unmatched=ambiguous=0;}status->setText("Ready");progress->setValue(0);progress->setVisible(false);});
     QObject::connect(copy,&QPushButton::clicked,w,[]{QApplication::clipboard()->setText(status->text()+"\n"+resultLabel->text()+"\nSelected source:\n"+inLabel->text()+"\nOBS output:\n"+outLabel->text()+"\n"+detail->text());});
     auto *timer=new QTimer(w); QObject::connect(timer,&QTimer::timeout,w,[]{refresh();});
     if(!obs_frontend_add_dock_by_id(dockId,"NuyoX Capture Analyzer",w)) { delete w; return false; }

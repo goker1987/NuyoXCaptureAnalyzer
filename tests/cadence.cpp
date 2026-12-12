@@ -4,6 +4,7 @@
 #include "audio_sync.hpp"
 #include "audio_session.hpp"
 #include "render_sync_math.hpp"
+#include "live_trace_core.hpp"
 #include <iostream>
 #define CHECK(x) do { if(!(x)) { std::cerr << "Failed: " #x << '\n'; return 1; } } while(0)
 int main() {
@@ -84,5 +85,15 @@ int main() {
     CHECK(!nuyox::responseMatches(72,65,6,1000.0/60));
     CHECK(nuyox::residualAcceptable(5.3,1000.0/60));
     CHECK(!nuyox::residualAcceptable(35,1000.0/60));
-    std::cout << "Cadence and render calibration core tests passed\n";
+    nuyox::LiveQueue<2> q;
+    CHECK(q.push({1000000000,1000000000}));
+    CHECK(q.push({1016666667,1016666667}));
+    CHECK(!q.push({1033333333,1033333333})&&q.dropped()==1);
+    nuyox::LiveEvent e; nuyox::LiveDelta delta;
+    CHECK(q.pop(e)&&!delta.push(e).arrivalValid);
+    CHECK(q.pop(e));auto lp=delta.push(e);
+    CHECK(lp.arrivalValid&&lp.mediaValid&&std::abs(lp.arrival-16.666667)<0.001);
+    CHECK(!q.pop(e));q.reset();CHECK(q.dropped()==0&&q.push({1,1}));
+    auto backwards=delta.push({1016666666,1});CHECK(!backwards.arrivalValid&&!backwards.mediaValid);
+    std::cout << "Cadence, render calibration and live trace core tests passed\n";
 }
