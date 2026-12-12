@@ -1,0 +1,57 @@
+name: OBS 33.0.3 Windows x64
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Core tests
+        run: |
+          cmake -S . -B build-core -DNUYOX_BUILD_PLUGIN=OFF -A x64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build-core --config Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest --test-dir build-core -C Release --output-on-failure
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Fetch exact OBS version
+        uses: actions/checkout@v4
+        with:
+          repository: obsproject/obs-studio
+          ref: '33.0.3'
+          path: obs-sdk
+          submodules: recursive
+          persist-credentials: false
+      - name: Configure OBS and analyzer
+        working-directory: obs-sdk
+        shell: pwsh
+        run: |
+          $source = (Join-Path $env:GITHUB_WORKSPACE 'cmake/obs-in-tree').Replace('\','/')
+          Add-Content CMakeLists.txt ('add_subdirectory("' + $source + '" "nuyox-plugin")')
+          cmake --preset windows-x64 -DENABLE_BROWSER=OFF -DENABLE_SCRIPTING=OFF -DENABLE_VST=OFF -DENABLE_WEBRTC=OFF -DENABLE_AJA=OFF -DENABLE_VLC=OFF
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build analyzer DLL
+        working-directory: obs-sdk
+        run: |
+          cmake --build build_x64 --config RelWithDebInfo --target nuyox-capture-analyzer --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Stage OBS 33 package
+        shell: pwsh
+        run: |
+          $dlls = @(Get-ChildItem obs-sdk/build_x64 -Recurse -File -Filter nuyox-capture-analyzer.dll | Where-Object { $_.FullName -match 'RelWithDebInfo' })
+          if ($dlls.Count -lt 1) { throw "Analyzer DLL not found" }
+          $dest = "package/nuyox-capture-analyzer"
+          New-Item -ItemType Directory -Force "$dest/data" | Out-Null
+          Copy-Item $dlls[0].FullName "$dest/nuyox-capture-analyzer.dll"
+          Copy-Item docs/install-obs33.md "$dest/INSTALL.md"
+          Copy-Item LICENSE "$dest/LICENSE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NuyoXCaptureAnalyzer-0.1.0-OBS33.0.3-Windows-x64
+          path: package/
+          if-no-files-found: error
