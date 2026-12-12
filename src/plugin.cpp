@@ -29,7 +29,7 @@
 #include "audio_panel.hpp"
 
 OBS_DECLARE_MODULE()
-MODULE_EXPORT const char *obs_module_description(void) { return "NuyoX Capture Analyzer v0.1.5"; }
+MODULE_EXPORT const char *obs_module_description(void) { return "NuyoX Capture Analyzer v0.1.6"; }
 namespace {
 struct Probe {
     nuyox::Timing media, arrival;
@@ -54,7 +54,7 @@ uint32_t lagEnd=0;
 uint64_t endNs=0;
 bool hasRun=false;
 nuyox::AudioPanel audioPanel;
-bool avMode=false;
+std::atomic<bool> avMode{false};
 unsigned captureConfigured=120;
 QSpinBox *captureRate=nullptr;
 QPointer<QWidget> dock;
@@ -139,11 +139,11 @@ void raw(void *,video_data *f) {
     output.last=sample; output.haveLast=true; ++output.sampled;
 }
 const char *filterName(void *) { return "NuyoX Input Timing"; }
-obs_properties_t *filterProps(void *) {auto *props=obs_properties_create();obs_properties_add_text(props,"info","Passive measurement only. Does not delay or modify video. Open Docks > NuyoX Capture Analyzer to start a test.",OBS_TEXT_INFO);return props;}
+obs_properties_t *filterProps(void *) {auto *props=obs_properties_create();obs_properties_add_text(props,"info","Optional source-side cadence probe. No intentional delay or frame modification. Not needed for Audio Sync. Use only for Video diagnostics.",OBS_TEXT_INFO);return props;}
 void *makeFilter(obs_data_t *,obs_source_t *) { ++filters; return new int(0); }
 void destroyFilter(void *p) { --filters; delete static_cast<int*>(p); }
 obs_source_frame *filterVideo(void *,obs_source_frame *f) {
-    if(!measuring.load(std::memory_order_relaxed)||!f||filters!=1) return f;
+    if(!measuring.load(std::memory_order_relaxed)||avMode||!f||filters!=1) return f;
     auto now=os_gettime_ns();
     std::unique_lock<std::mutex> lock(mx,std::try_to_lock);
     if(!lock) { ++skipped; return f; }
@@ -172,7 +172,7 @@ void start(bool timed,bool av=false) {
     if(!obs_get_video_info(&vi)||!vi.fps_num||!vi.fps_den) { status->setText("OBS video unavailable"); preparing=false;controls(false);return; }
     {
         std::lock_guard<std::mutex> lock(mx);
-        input={}; output={}; skipped=0; calibration=timed;
+        input={}; output={}; skipped=0; calibration=timed&&!av;
         expected=std::clamp(unsigned(std::lround(double(expectedStep->value())*vi.fps_den/vi.fps_num)),1u,8u); captureConfigured=unsigned(captureRate->value()); hasRun=true; endNs=0; lagEnd=0;
         markerMode=!av && timed; seen.clear(); order.clear(); selected={};
         matched=unmatched=ambiguous=0;
@@ -183,10 +183,10 @@ void start(bool timed,bool av=false) {
     conv.format=VIDEO_FORMAT_I420; conv.width=160; conv.height=90;
     conv.colorspace=VIDEO_CS_DEFAULT; conv.range=VIDEO_RANGE_DEFAULT;
     if(av&&!audioPanel.begin(warmUntil,1000.0*vi.fps_den/vi.fps_num)) {hasRun=false;status->setText("Audio calibration not started");progress->setValue(0);preparing=false;controls(false);return;}
-    if(av){beginNs=warmUntil-10000000000ULL;lagStart=obs_get_lagged_frames();}
+    if(av){beginNs=warmUntil;lagStart=obs_get_lagged_frames();}
     obs_add_raw_video_callback(&conv,raw,nullptr); connected=true;
     measuring=true;preparing=false;controls(true);
-    progress->setValue(0);status->setText(timed?"Preparing test…":"Live analysis");
+    progress->setValue(0);status->setText(av?"Live audio calibration — Stop when stable":(timed?"Preparing test…":"Live analysis"));
 }
 QString metrics(const Probe &p) {
     if(!p.media.valid) return QString("Awaiting frames (%1 observed)").arg(qulonglong(p.media.count));
@@ -201,7 +201,14 @@ QString metrics(const Probe &p) {
 void refresh() {
     if(!dock||preparing) return;
     auto now=os_gettime_ns();
-    if(measuring&&avMode) audioPanel.tick();
+    if(!measuring&&audioPanel.empty())audioPanel.refreshSources();
+    if(measuring&&avMode) {
+        audioPanel.tick();
+        auto seconds=now>warmUntil?(now-warmUntil)/1000000000ULL:0;
+        progress->setValue(int(std::min<uint64_t>(120,seconds)));
+        status->setText(QString("Live audio · %1 s · Stop when stable").arg(qulonglong(seconds)));
+        if(seconds>=480){stop(true);status->setText("Audio safety limit reached — result saved");}
+    }
     if(measuring&&calibration)progress->setValue(now<warmUntil?0:int(std::min<uint64_t>(120,(now-warmUntil)/1000000000ULL)));
     if(measuring && calibration && now>=warmUntil+120000000000ULL) {
         stop(true); progress->setValue(120);status->setText("Measurement complete");
@@ -239,7 +246,7 @@ void refresh() {
     detail->setText(report);
     if(!hasRun) { resultLabel->setText("RESULT: No measurement yet.");videoSummary->setText("Ready."); return; }
     if(measuring && now<warmUntil) { resultLabel->setText("RESULT: Warming up.");if(!avMode)videoSummary->setText("Preparing test…");return; }
-    if(!a.media.valid || !b.media.valid) {
+    if((!avMode&&!a.media.valid) || !b.media.valid) {
         resultLabel->setText("RESULT: INCOMPLETE — selected source or output data missing.");if(!avMode)videoSummary->setText("No video data — check capture source and filter.");
         return;
     }
@@ -252,7 +259,7 @@ void refresh() {
     result+=QString("Output callback jitter: %1 ms (not content cadence).\n")
         .arg(b.arrival.jitter(),0,'f',4);
     result+=QString("Configured capture FPS (user-declared): %1\n").arg(captureConfigured);
-    if(avMode) result+="Motion cadence: not evaluated in audio mode.";
+    if(avMode) result+="Audio mode: source video filter not required. See Audio results.";
     else if(!markerMode) result+="Motion cadence: NOT VERIFIED — enable reference ID mode. Sparse luma repeats cannot confirm duplicate frames.";
     else {
         uint64_t total=0;
@@ -285,7 +292,11 @@ void refresh() {
 }
 void onEvent(enum obs_frontend_event e,void *) {
     if(e==OBS_FRONTEND_EVENT_EXIT) {stop();audioPanel.shutdown();}
-    else if(measuring&&avMode&&(e==OBS_FRONTEND_EVENT_STREAMING_STARTING||e==OBS_FRONTEND_EVENT_RECORDING_STARTING||e==OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTING||e==OBS_FRONTEND_EVENT_SCENE_CHANGED)){stop();status->setText("Calibration stopped: OBS state changed.");}
+    else if(e==OBS_FRONTEND_EVENT_FINISHED_LOADING||e==OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED||e==OBS_FRONTEND_EVENT_SCENE_CHANGED){
+        if(measuring&&avMode){stop();status->setText("Calibration stopped: OBS scene changed.");}
+        audioPanel.refreshSources();
+    }
+    else if(measuring&&avMode&&(e==OBS_FRONTEND_EVENT_STREAMING_STARTING||e==OBS_FRONTEND_EVENT_RECORDING_STARTING||e==OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTING)){stop();status->setText("Calibration stopped: OBS state changed.");}
 }
 }
 bool obs_module_load(void) {
@@ -297,7 +308,7 @@ bool obs_module_load(void) {
     obs_register_source(&info);
     auto *w=new QWidget; dock=w;
     auto *layout=new QVBoxLayout(w);layout->setContentsMargins(8,8,8,8);layout->setSpacing(6);
-    auto *head=new QLabel("NuyoX Capture Analyzer  |  0.1.5");head->setStyleSheet("font-weight:600;");layout->addWidget(head);
+    auto *head=new QLabel("NuyoX Capture Analyzer  |  0.1.6");head->setStyleSheet("font-weight:600;");layout->addWidget(head);
     status=new QLabel("Ready");status->setWordWrap(true);layout->addWidget(status);
     progress=new QProgressBar;progress->setRange(0,120);progress->setValue(0);progress->setFormat("%v / 120 s");layout->addWidget(progress);
     tabs=new QTabWidget;layout->addWidget(tabs);
@@ -319,13 +330,14 @@ bool obs_module_load(void) {
     detail=new QLabel;detail->setWordWrap(true);dl->addWidget(detail);
     resultLabel=new QLabel("No measurement yet.");resultLabel->setWordWrap(true);dl->addWidget(resultLabel);
     audioPanel.attach(audioTab,audioLayout,dl);
-    auto *av=new QPushButton("Start 2-minute audio test");audioLayout->addWidget(av);audioLayout->addStretch();
+    auto *av=new QPushButton("Start live audio sync");audioLayout->addWidget(av);audioLayout->addStretch();
     auto *bottom=new QHBoxLayout;auto *end=new QPushButton("Stop");auto *reset=new QPushButton("Reset");auto *copy=new QPushButton("Copy report");bottom->addWidget(end);bottom->addWidget(reset);bottom->addWidget(copy);layout->addLayout(bottom);
     startVideo=cal;startLive=live;startAudio=av;stopButton=end;resetButton=reset;controls(false);
+    QObject::connect(tabs,&QTabWidget::currentChanged,w,[](int i){if(i==1)audioPanel.refreshSources();});
     QObject::connect(av,&QPushButton::clicked,w,[]{start(true,true);});
     QObject::connect(live,&QPushButton::clicked,w,[]{start(false);});
     QObject::connect(cal,&QPushButton::clicked,w,[]{start(true);});
-    QObject::connect(end,&QPushButton::clicked,w,[]{stop();status->setText("Stopped");});
+    QObject::connect(end,&QPushButton::clicked,w,[]{stop();status->setText("Measurement stopped — result saved");});
     QObject::connect(reset,&QPushButton::clicked,w,[]{stop();audioPanel.reset();hasRun=false;{std::lock_guard<std::mutex> lock(mx);input={};output={};selected={};skipped=0;matched=unmatched=ambiguous=0;}status->setText("Ready");progress->setValue(0);});
     QObject::connect(copy,&QPushButton::clicked,w,[]{QApplication::clipboard()->setText(status->text()+"\n"+resultLabel->text()+"\nSelected source:\n"+inLabel->text()+"\nOBS output:\n"+outLabel->text()+"\n"+detail->text()+"\n"+audioPanel.report());});
     auto *timer=new QTimer(w); QObject::connect(timer,&QTimer::timeout,w,[]{refresh();});
