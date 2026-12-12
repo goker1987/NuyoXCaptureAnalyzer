@@ -18,6 +18,7 @@
 #include <mutex>
 #include <atomic>
 #include "audio_sync.hpp"
+#include "audio_session.hpp"
 
 namespace nuyox {
 class AudioPanel {
@@ -25,7 +26,8 @@ class AudioPanel {
     QLabel *label=nullptr,*summary=nullptr;
     QPushButton *apply=nullptr,*reloadButton=nullptr;
     bool uiBusy=false;
-    QCheckBox *allowIsolation=nullptr;
+    AudioSession session;
+    QString finishReason;
     // Published immutable event slots: single writer per stream, UI reads only published slots.
     std::array<uint64_t,256> liveVideo{},liveAudio{};
     QWidget *parent=nullptr;
@@ -72,12 +74,9 @@ class AudioPanel {
     bool prepareTrack() {
         routeNote.clear();
         for(size_t i=0;i<6;++i){mix=i;if(isolated()){routeNote=QString("Using existing isolated track %1.").arg(i+1);return true;}}
-        // Use one temporary mixer lane, only with consent and never while output is active.
+        // Start explicitly authorizes the temporary routing described in the UI.
+        // Prefer a lane with no active program audio; track 6 is the fallback.
         mix=5;
-        if(!allowIsolation->isChecked()) {
-            summary->setText("No isolated track. Enable temporary track isolation below and press Start again.");
-            return false;
-        }
         if(!sourceProblem().isEmpty()){summary->setText(sourceProblem());return false;}
         std::vector<obs_source_t*> all; obs_enum_sources(collect,&all);
         uint32_t bit=1u<<mix;
@@ -148,18 +147,20 @@ class AudioPanel {
 public:
     void attach(QWidget *w,QVBoxLayout *layout,QVBoxLayout *details) {
         parent=w;
-        auto *hint=new QLabel("Play AV-calibration.mkv on the gaming PC. Start, watch the live offset, then Stop when stable (120 s recommended).");hint->setWordWrap(true);layout->addWidget(hint);
+        auto *hint=new QLabel("Play AV-calibration.mkv on the gaming PC. Start, watch the offset, and Stop anytime. Automatically finishes at 120 s.");hint->setWordWrap(true);layout->addWidget(hint);
         sources=new QComboBox; sources->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
         auto *sourceRow=new QHBoxLayout;sourceRow->addWidget(sources,1);
         auto *reload=new QPushButton("Refresh");reloadButton=reload;sourceRow->addWidget(reload);layout->addLayout(sourceRow);
-        allowIsolation=new QCheckBox("Allow temporary track isolation (restored on Stop)");layout->addWidget(allowIsolation);
+        auto *routingHint=new QLabel("Start temporarily isolates audio if needed; original routing is restored on finish or Stop.");routingHint->setWordWrap(true);layout->addWidget(routingHint);
         summary=new QLabel("Choose the capture audio source.");summary->setWordWrap(true);layout->addWidget(summary);
         QObject::connect(reload,&QPushButton::clicked,w,[this]{ refreshSources(); });
         label=new QLabel("Audio details: not measured.");label->setWordWrap(true);details->addWidget(label);
         apply=new QPushButton("Apply recommended OBS sync offset");apply->setEnabled(false);layout->addWidget(apply);
         QObject::connect(apply,&QPushButton::clicked,w,[this]{
-            if(uiBusy||!ready||running||!target||sources->currentText()!=QString::fromUtf8(obs_source_get_name(target))||!sourceProblem().isEmpty()||obs_source_get_sync_offset(target)!=original
-               ||obs_frontend_streaming_active()||obs_frontend_recording_active()) return;
+            if(uiBusy||!ready||running)return;
+            if(!target||sources->currentText()!=QString::fromUtf8(obs_source_get_name(target))||!sourceProblem().isEmpty()||obs_source_get_sync_offset(target)!=original) {
+                ready=false;apply->setEnabled(false);summary->setText("Audio source or current offset changed. Start a new measurement.");return;
+            }
             if(QMessageBox::question(parent,"Apply offset",
                 QString("%1\nSet %2 from %3 to %4 ms? Re-test to verify.")
                     .arg(validated?QString("Measurement passed quality checks."):QString("Trial estimate: quality warnings remain. This is not a verified calibration."))
@@ -167,14 +168,14 @@ public:
             if(uiBusy||!ready||!target||!sourceProblem().isEmpty()||obs_source_get_sync_offset(target)!=original)return;
             obs_source_set_sync_offset(target,suggestion*1000000LL);
             ready=false;apply->setEnabled(false);
-            summary->setText(QString("Applied %1 ms. Re-test to verify.").arg(qlonglong(suggestion)));
+            summary->setText(QString("Current offset: %1 ms (applied)\nStart again to verify residual delay.").arg(qlonglong(suggestion)));
             label->setText(label->text()+QString("\nApplied %1 ms (previous %2 ms). Run calibration again to verify.")
                 .arg(qlonglong(suggestion)).arg(double(original)/1e6,0,'f',1));
         });
         QObject::connect(sources,&QComboBox::currentTextChanged,w,[this]{if(!running){ready=false;apply->setEnabled(false);summary->setText("Ready — start audio calibration.");}});
         refreshSources();
     }
-    void setBusy(bool busy){uiBusy=busy;if(sources)sources->setEnabled(!busy);if(reloadButton)reloadButton->setEnabled(!busy);if(allowIsolation)allowIsolation->setEnabled(!busy);if(apply)apply->setEnabled(!busy&&ready);}
+    void setBusy(bool busy){uiBusy=busy;if(sources)sources->setEnabled(!busy);if(reloadButton)reloadButton->setEnabled(!busy);if(apply)apply->setEnabled(!busy&&ready);}
     bool empty() const {return sources&&sources->count()==0;}
     void refreshSources() {
         if(!sources||running||uiBusy)return;
@@ -194,7 +195,8 @@ public:
         original=obs_source_get_sync_offset(target);
         // Start the entire warm-up and measurement after routing confirmation.
         warm=os_gettime_ns();
-        const auto end=warm+480000000000ULL;
+        const auto end=warm+AudioSession::duration;
+        session.start(warm);finishReason.clear();
         {std::scoped_lock lock(audioMutex,videoMutex);v.clear();a.clear();v.reserve(256);a.reserve(256);tone={};bright=videoSeen=audioBad=videoBad=false;lastAudio=expectedAudio=lastVideo=0;
          from=warm;until=end;frameMs=interval;audioMissed=videoMissed=audioCount=videoCount=0;audioGaps=videoGaps=0;conflict=false;}
         audio_convert_info c{};c.samples_per_sec=48000;c.format=AUDIO_FORMAT_FLOAT_PLANAR;c.speakers=SPEAKERS_MONO;
@@ -221,16 +223,16 @@ public:
         }
         bright=on;videoSeen=true;
     }
-    void tick() {
-        if(!running) return;
+    AudioFinish tick(uint64_t now) {
+        if(!running) return AudioFinish::none;
         if(!isolated()||obs_source_get_sync_offset(target)!=original) conflict=true;
         for(const auto &r:routes)if(obs_source_get_audio_mixers(r.source)!=r.temporary)conflict=true;
         const auto nv=videoCount.load(std::memory_order_acquire),na=audioCount.load(std::memory_order_acquire);
         std::vector<uint64_t> vs(liveVideo.begin(),liveVideo.begin()+nv),as(liveAudio.begin(),liveAudio.begin()+na);
         auto r=pairPulses(vs,as,2*frameMs+10);
         if(r.hasEstimate()) {
-            summary->setText(QString("Audio delay: %1 ms\nCalculated offset: %2 ms\n%3 pairs · Live estimate")
-                .arg(r.robustDelay,0,'f',1).arg(qlonglong(recommendedMs(original,r.robustDelay))).arg(qulonglong(r.pairs)));
+            summary->setText(QString("Current offset: %1 ms\nMeasured delay: %2 ms\nRecommended offset: %3 ms\n%4 pairs · Latest: %5 ms")
+                .arg(double(original)/1e6,0,'f',0).arg(r.robustDelay,0,'f',1).arg(qlonglong(recommendedMs(original,r.robustDelay))).arg(qulonglong(r.pairs)).arg(r.events.back().delta,0,'f',1));
         } else summary->setText(QString("Waiting for matching signal… Video %1 / Audio %2").arg(nv).arg(na));
         QString live=QString("LIVE audio | %1 | Track %2 | existing offset %3 ms\nVideo/audio pulses: %4/%5 | paired: %6")
             .arg(QString::fromUtf8(obs_source_get_name(target))).arg(mix+1).arg(double(original)/1e6,0,'f',1).arg(nv).arg(na).arg(qulonglong(r.pairs));
@@ -238,7 +240,13 @@ public:
             .arg(r.events.back().delta,0,'f',2).arg(r.robustDelay,0,'f',2).arg(qlonglong(recommendedMs(original,r.robustDelay)));
         if(conflict)live+="\nSource routing or offset changed; restart required before applying.";
         label->setText(live);
+        auto end=session.tick(now,r.pairs);
+        if(end==AudioFinish::duration)finishReason="120-second measurement complete";
+        else if(end==AudioFinish::signalEnded)finishReason="Reference signal stopped; result saved";
+        else if(end==AudioFinish::noSignal)finishReason="No matching reference signal; check playback";
+        return end;
     }
+    QString completionMessage() const {return finishReason;}
     void stop(bool finished) {
         bool was=running.exchange(false);
         if(connected){obs_remove_raw_audio_callback(mix,audio,this);connected=false;}
@@ -247,6 +255,7 @@ public:
         std::scoped_lock lock(audioMutex,videoMutex);
         auto r=pairPulses(v,a,2*frameMs+10);
         complete=finished;
+        if(finishReason.isEmpty())finishReason="Measurement stopped; result saved";
         const bool sourceUnchanged=!conflict&&isolated()&&obs_source_get_sync_offset(target)==original;
         validated=r.valid&&sourceUnchanged&&!audioBad&&!videoBad&&!audioMissed.load()&&!videoMissed.load()&&!audioGaps&&!videoGaps;
         // A numeric estimate and its quality grade are separate. A trial is
@@ -281,7 +290,8 @@ public:
         if(audioGaps||videoGaps)reasons<<"Media timestamp discontinuities";
         if(audioBad||videoBad)reasons<<"Invalid timestamps or overflow";
         if(conflict)reasons<<"Source routing or offset changed";
-        if(!finished)reasons<<"Measurement stopped early (partial result)";
+        if(!finished)reasons<<"User stopped measurement (partial result)";
+        result+="\nEnd reason: "+finishReason;
         if(!reasons.isEmpty())result+="\nValidation: "+reasons.join("; ");
         if(audioBad||videoBad)result+="\nNon-monotonic timestamps or event buffer overflow.";
         if(conflict)result+="\nAudio routing or offset changed during measurement.";
@@ -294,8 +304,8 @@ public:
         result+=QString("\nVideo resolution ~%1 ms/frame; tone window 5 ms. Player A/V bias unknown.").arg(frameMs,0,'f',2);
         result+="\n"+routeNote+" Original routing restored where unchanged.";
         if(r.hasEstimate()) {
-            summary->setText(QString("Audio delay: %1 ms\nOffset: %2 ms\n%3 pairs · %4")
-                .arg(r.robustDelay,0,'f',1).arg(qlonglong(suggestion)).arg(qulonglong(r.pairs))
+            summary->setText(QString("Current offset: %1 ms\nMeasured delay: %2 ms\nRecommended offset: %3 ms\n%4 pairs · %5")
+                .arg(double(original)/1e6,0,'f',0).arg(r.robustDelay,0,'f',1).arg(qlonglong(suggestion)).arg(qulonglong(r.pairs))
                 .arg(validated?"Quality checks passed":"Provisional estimate"));
         } else if(v.empty())summary->setText("No video pulse detected.");
         else if(a.empty())summary->setText("No audio tone detected.");

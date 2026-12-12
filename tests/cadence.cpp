@@ -2,6 +2,7 @@
 #include "measurement.hpp"
 #include "marker.hpp"
 #include "audio_sync.hpp"
+#include "audio_session.hpp"
 #include <iostream>
 #define CHECK(x) do { if(!(x)) { std::cerr << "Failed: " #x << '\n'; return 1; } } while(0)
 int main() {
@@ -60,5 +61,20 @@ int main() {
     nuyox::ToneDetector partial;unsigned falsePulses=0;
     for(unsigned i=0;i<4800;++i){uint64_t event=0;if(partial.sample(float(0.2*std::sin(6.283185307179586*i/48)),1000000000ULL+uint64_t(i)*1000000000ULL/48000,event))++falsePulses;}
     CHECK(falsePulses==0);
-    std::cout << "Cadence core tests passed\n";
+    using nuyox::AudioFinish;
+    nuyox::AudioSession session;
+    auto sec=nuyox::AudioSession::second;
+    session.start(100*sec);
+    CHECK(session.tick(102*sec,1)==AudioFinish::none);
+    CHECK(session.tick(109*sec,1)==AudioFinish::none);
+    CHECK(session.tick(110*sec,1)==AudioFinish::signalEnded);
+    session.start(200*sec);
+    CHECK(session.tick(219*sec,0)==AudioFinish::none);
+    CHECK(session.tick(220*sec,0)==AudioFinish::noSignal);
+    session.start(300*sec);
+    for(uint64_t i=2;i<120;i+=2) CHECK(session.tick((300+i)*sec,size_t(i/2))==AudioFinish::none);
+    CHECK(session.tick(420*sec,60)==AudioFinish::duration);
+    session.start(500*sec);
+    CHECK(session.pairs==0 && session.tick(502*sec,1)==AudioFinish::none);
+    std::cout << "Cadence and audio session core tests passed\n";
 }

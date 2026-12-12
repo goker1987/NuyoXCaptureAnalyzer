@@ -29,7 +29,7 @@
 #include "audio_panel.hpp"
 
 OBS_DECLARE_MODULE()
-MODULE_EXPORT const char *obs_module_description(void) { return "NuyoX Capture Analyzer v0.1.6"; }
+MODULE_EXPORT const char *obs_module_description(void) { return "NuyoX Capture Analyzer v0.1.7"; }
 namespace {
 struct Probe {
     nuyox::Timing media, arrival;
@@ -203,11 +203,12 @@ void refresh() {
     auto now=os_gettime_ns();
     if(!measuring&&audioPanel.empty())audioPanel.refreshSources();
     if(measuring&&avMode) {
-        audioPanel.tick();
+        auto finish=audioPanel.tick(now);
         auto seconds=now>warmUntil?(now-warmUntil)/1000000000ULL:0;
         progress->setValue(int(std::min<uint64_t>(120,seconds)));
-        status->setText(QString("Live audio · %1 s · Stop when stable").arg(qulonglong(seconds)));
-        if(seconds>=480){stop(true);status->setText("Audio safety limit reached — result saved");}
+        if(finish!=nuyox::AudioFinish::none) {
+            stop(true);status->setText(audioPanel.completionMessage());
+        } else status->setText(QString("Live audio · %1 / 120 s").arg(qulonglong(seconds)));
     }
     if(measuring&&calibration)progress->setValue(now<warmUntil?0:int(std::min<uint64_t>(120,(now-warmUntil)/1000000000ULL)));
     if(measuring && calibration && now>=warmUntil+120000000000ULL) {
@@ -308,7 +309,7 @@ bool obs_module_load(void) {
     obs_register_source(&info);
     auto *w=new QWidget; dock=w;
     auto *layout=new QVBoxLayout(w);layout->setContentsMargins(8,8,8,8);layout->setSpacing(6);
-    auto *head=new QLabel("NuyoX Capture Analyzer  |  0.1.6");head->setStyleSheet("font-weight:600;");layout->addWidget(head);
+    auto *head=new QLabel("NuyoX Capture Analyzer  |  0.1.7");head->setStyleSheet("font-weight:600;");layout->addWidget(head);
     status=new QLabel("Ready");status->setWordWrap(true);layout->addWidget(status);
     progress=new QProgressBar;progress->setRange(0,120);progress->setValue(0);progress->setFormat("%v / 120 s");layout->addWidget(progress);
     tabs=new QTabWidget;layout->addWidget(tabs);
@@ -330,7 +331,7 @@ bool obs_module_load(void) {
     detail=new QLabel;detail->setWordWrap(true);dl->addWidget(detail);
     resultLabel=new QLabel("No measurement yet.");resultLabel->setWordWrap(true);dl->addWidget(resultLabel);
     audioPanel.attach(audioTab,audioLayout,dl);
-    auto *av=new QPushButton("Start live audio sync");audioLayout->addWidget(av);audioLayout->addStretch();
+    auto *av=new QPushButton("Start audio sync");audioLayout->addWidget(av);audioLayout->addStretch();
     auto *bottom=new QHBoxLayout;auto *end=new QPushButton("Stop");auto *reset=new QPushButton("Reset");auto *copy=new QPushButton("Copy report");bottom->addWidget(end);bottom->addWidget(reset);bottom->addWidget(copy);layout->addLayout(bottom);
     startVideo=cal;startLive=live;startAudio=av;stopButton=end;resetButton=reset;controls(false);
     QObject::connect(tabs,&QTabWidget::currentChanged,w,[](int i){if(i==1)audioPanel.refreshSources();});
