@@ -51,7 +51,11 @@ jobs:
           Copy-Item docs/install-obs33.md "$dest/INSTALL.md"
           Copy-Item LICENSE "$dest/LICENSE"
       - name: Generate synchronized A/V reference clip
-        run: python tools/make-av-clip.py
+        run: |
+          python -m pip install imageio-ffmpeg==0.6.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/make-av-clip.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: NuyoXCaptureAnalyzer-0.1.0-OBS33.0.3-Windows-x64
