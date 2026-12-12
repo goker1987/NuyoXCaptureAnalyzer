@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "measurement.hpp"
 #include "marker.hpp"
+#include "audio_sync.hpp"
 #include <iostream>
 #define CHECK(x) do { if(!(x)) { std::cerr << "Failed: " #x << '\n'; return 1; } } while(0)
 int main() {
@@ -28,5 +29,15 @@ int main() {
     for(uint32_t id:{1,3,6,7,9}) m.push(id);
     CHECK(m.steps[1]==1 && m.steps[2]==2 && m.steps[3]==1);
     m.push({}); m.push(100); CHECK(m.steps[9]==0);
+    std::vector<uint64_t> v,a;
+    for(uint64_t i=0;i<50;++i){v.push_back(1000000000ULL+i*2000000000ULL);a.push_back(v.back()+72000000ULL);}
+    auto sr=nuyox::pairPulses(v,a);
+    CHECK(sr.valid && sr.pairs==50 && std::abs(sr.median-72)<0.001);
+    CHECK(nuyox::recommendedMs(0,sr.median)==-72);
+    CHECK(nuyox::recommendedMs(-50000000,22)==-72);
+    a.resize(3);CHECK(!nuyox::pairPulses(v,a).valid);
+    nuyox::ToneDetector td;unsigned pulses=0;
+    for(unsigned i=0;i<4800;++i){uint64_t event=0; if(td.sample(float(0.2*std::sin(6.283185307179586*i/48)),1000000000ULL+i*1000000000ULL/48000,event))++pulses;}
+    CHECK(pulses==1);
     std::cout << "Cadence core tests passed\n";
 }

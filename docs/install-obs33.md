@@ -6,4 +6,11 @@ Start Live Analysis or 120-second measurement. No encoder, recording or streamin
 
 Uninstall: exit OBS and remove only the nuyox-capture-analyzer folder. In case of a startup failure, use OBS safe mode or remove the folder while OBS is closed.
 
-Reference grid ID decoding is available; see docs/cadence-reference.md in the repository. The filter observes post-selection source frames. Not implemented: direct pre-selection capture probe, A/V calibration, automatic configuration optimization. No settings are changed by this build.
+Reference grid ID decoding is available; see docs/cadence-reference.md in the repository. The filter observes post-selection source frames. Not implemented: direct pre-selection capture probe, automatic configuration optimization. No settings are changed by this build.
+
+
+## Controlled cadence test
+On Gaming PC open reference-generator.html locally, fullscreen on the gaming display. Test a capture-only scene, no overlays/crop. Keep capture fixed at 120 FPS for 120 and 60 OBS output tests; enter 120 in the configured capture field. For nominal 240Hz generator select expected ID step 2 at OBS 120 and 4 at OBS 60. Then repeat at capture 60 / OBS 60. Copy measurement report. Browser refresh is not a hardware clock; selected-source probe is after OBS frame selection.
+
+## Audio sync
+Play AV-calibration.mkv full-screen on the gaming PC (normal speed, no player audio delay), with audio going through the actual HDMI or Line-In route. Select the corresponding active OBS audio source and a track on which only that source is active and unmuted; mute other sources temporarily or use an isolated track. Start playback and then the 120-second audio sync test promptly; the clip lasts 150 seconds. Do not loop during the test. Stop streaming/recording. The video center box and 1kHz tone share media PTS; the player, display capture and audio device path may introduce additional latency. The result measures OBS mixed output timestamps, not callback arrival times. Positive A/V residual means audio is late; suggested absolute offset = existing offset minus residual. Apply only after review and verify with a second run. Video frame quantization and player bias limit absolute accuracy. No recommendation for poor pairing/track conflicts. Avoid high contrast test patterns if sensitive to flashing light.
