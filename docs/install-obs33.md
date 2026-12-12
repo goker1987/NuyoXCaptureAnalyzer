@@ -20,3 +20,6 @@ Select Start live analysis while playing normally. The rolling 10-second display
 
 ## v0.3.0 engine monitor
 Supersedes previous dock instructions. Add exactly one enabled NuyoX Input Timing filter to the active capture source. Monitoring starts automatically. No test buttons or pixel analysis. Source profiler enabled globally; this may add overhead. Ingress is a rolling summary, sampled 4 Hz, not raw per-frame arrivals. Selected source delta, engine-relative phase and timing error use OBS timestamps. Composition callback is not physical screen presentation. Stream graph uses track 0 interleaved video packet DTS and arrival, not network delivery. Exact queue depth and discard reason still require core instrumentation. Rolling 10s graphs redraw at ~60 Hz; logs rotate at 32 MiB, latest 12 files retained. Audio calibration filter unchanged.
+
+## v0.3.1
+Shared capture input plus Live, Recording and Stream sections. Responsive two-column cards, larger labels. Independent track-0 video packet callbacks for recording and streaming; CSV lane recording_video uses same fields as stream_video. Composition a is tick-to-render callback CPU elapsed ms; -1 means unavailable. Packet c/d -1 means unavailable, otherwise encode request elapsed and composition-to-interleave ms. Output callbacks do not prove disk writes or network delivery. Audio sync filter unchanged.

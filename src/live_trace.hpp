@@ -3,6 +3,7 @@
 #include "live_trace_core.hpp"
 #include <QWidget>
 #include <QPainter>
+#include <QResizeEvent>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QLabel>
@@ -39,13 +40,13 @@ class LiveTrace {
     QString path;
     std::atomic<double> target{0};
     unsigned configured=0;
-    static const char* name(unsigned lane){static const char *n[]={"selected_source","obs_tick","composition","stream_video","ingress_profiler"};return n[lane];}
+    static const char* name(unsigned lane){static const char *n[]={"selected_source","obs_tick","composition","stream_video","ingress_profiler","recording_video"};return n[lane];}
     void consume(std::ofstream &file) {
         std::array<std::vector<LivePoint>,laneCount> points;
         for(unsigned i=0;i<laneCount;++i){
             LiveEvent e;
             while(queues[i].pop(e)){
-                auto p=deltas[i].push(e);points[i].push_back(p);
+                auto p=deltas[i].push(e);if(i==2&&e.a>=0)p.aux=e.a;if(i==3||i==5){p.aux=e.c;p.aux2=e.d;}points[i].push_back(p);
                 file<<name(i)<<','<<e.now<<','<<e.media<<','<<double(e.now-epoch)/1e6<<',';
                 if(p.arrivalValid)file<<p.arrival;file<<',';
                 if(p.mediaValid)file<<p.media;file<<','<<queues[i].dropped()<<','<<e.engine<<','<<e.generation<<',';
@@ -102,7 +103,7 @@ public:
     void stop(){active=false;finish=true;if(writer.joinable())writer.join();}
     void event(LiveLane lane,LiveEvent e){if(active.load(std::memory_order_relaxed))queues[unsigned(lane)].push(e);}
     void setTarget(double ms){target=ms;}
-    std::atomic<bool> streamActive{false};
+    std::atomic<bool> streamActive{false},recordingActive{false};
     bool running()const{return active.load();}
     bool failed()const{return error.load();}
     QString filePath()const{return path;}
@@ -121,59 +122,85 @@ class LiveGraph final:public QWidget {
         if(f==0)return p.mediaValid?p.media:NAN;
         if(f==1)return p.arrivalValid?p.arrival:NAN;
         if(f==2)return p.errorValid?p.error:NAN;
-        return p.phaseValid?p.phase:NAN;
+        if(f==3)return p.phaseValid?p.phase:NAN;
+        double v=f==4?p.aux:p.aux2;return v>=0?v:NAN;
     }
 public:
     explicit LiveGraph(LiveTrace&t,QWidget*parent=nullptr):QWidget(parent),trace(t){
-        setMinimumHeight(650);setMinimumWidth(320);timer.setTimerType(Qt::PreciseTimer);
+        setMinimumWidth(310);setMinimumHeight(1360);timer.setTimerType(Qt::PreciseTimer);
         QObject::connect(&timer,&QTimer::timeout,this,[this]{if(isVisible())update();});timer.start(16);
     }
 protected:
+    void resizeEvent(QResizeEvent *e)override{
+        QWidget::resizeEvent(e);int min=e->size().width()>=650?1320:2560;
+        if(minimumHeight()!=min)setMinimumHeight(min);
+    }
     void paintEvent(QPaintEvent*)override{
         QPainter p(this);p.setRenderHint(QPainter::Antialiasing);
-        auto fg=palette().color(QPalette::Text);p.fillRect(rect(),palette().color(QPalette::Base));
+        auto fg=palette().color(QPalette::Text),bg=palette().color(QPalette::Base),muted=palette().color(QPalette::Mid);
+        p.fillRect(rect(),palette().color(QPalette::Window));
         auto s=trace.snapshot();auto now=os_gettime_ns();double target=trace.targetMs();if(target<=0)target=16.667;
-        struct Spec{unsigned lane;int field;QString title;QColor color;};
+        const QColor cyan("#55c9ef"),green("#65d6a3"),gold("#eab865"),purple("#b49afc");
+        struct Spec{unsigned lane;int field;const char* title;const char* legend;QColor color;int other,otherField;QColor otherColor;};
         const Spec specs[]={
-            {4,0,"CAPTURE | ingress mean (OBS profiler)",QColor("#65d6a3")},
-            {0,0,"CAPTURE TO LIVE | selected source interval",QColor("#55c9ef")},
-            {0,2,"LIVE | selection error (source delta - tick delta)",QColor("#eab865")},
-            {0,3,"LIVE | relative source / engine phase",QColor("#b49afc")},
-            {1,1,"LIVE | engine tick / composition",QColor("#55c9ef")},
-            {3,0,trace.streamActive?"STREAM | video packet DTS / arrival":"STREAM | offline",QColor("#eab865")}
+            {4,0,"Input frame interval","Mean / rolling maximum",green,4,1,gold},
+            {0,0,"Selected frame interval","Source timestamp / OBS target",cyan,-1,0,green},
+            {0,2,"Selection error","Source delta minus engine delta",gold,-1,0,green},
+            {0,3,"Relative clock drift","Relative to segment start",purple,-1,0,green},
+            {1,1,"Engine tick interval","Actual callback / target",cyan,-1,0,green},
+            {2,1,"Composition interval","Render callback / target",green,-1,0,green},
+            {2,4,"Tick to composition","CPU elapsed time, not GPU time",purple,-1,0,green},
+            {1,0,"Engine clock interval","Scheduled tick timestamp",cyan,-1,0,green},
+            {5,0,"Video packet interval","DTS / callback",gold,5,1,green},
+            {5,5,"Output pipeline delay","Composition to interleave / encode request",purple,5,4,cyan},
+            {3,0,"Video packet interval","DTS / callback",gold,3,1,green},
+            {3,5,"Output pipeline delay","Composition to interleave / encode request",purple,3,4,cyan}
         };
-        int h=std::max(100,(height()-24)/6);
-        for(int row=0;row<6;++row){
-            const auto &spec=specs[row];int y=3+row*h;
-            double lo=row==2?-target*2:row==3?-target*4:0,hi=row==2?target*2:row==3?target*4:std::max(40.,target*3);
-            QRectF r(45,y+34,std::max(1,width()-55),h-43);
-            p.setPen(fg);p.drawText(QRectF(8,y,width()-16,20),Qt::AlignLeft|Qt::AlignVCenter,spec.title);
-            QColor grid=fg;grid.setAlpha(40);p.setPen(grid);
-            for(int j=0;j<=5;++j){double x=r.left()+r.width()*j/5;p.drawLine(QPointF(x,r.top()),QPointF(x,r.bottom()));}
-            for(int j=0;j<=2;++j){double yy=r.bottom()-r.height()*j/2;p.drawLine(QPointF(r.left(),yy),QPointF(r.right(),yy));p.setPen(fg);p.drawText(QRectF(0,yy-8,40,16),Qt::AlignRight|Qt::AlignVCenter,QString::number(lo+(hi-lo)*j/2,'f',0));p.setPen(grid);}
-            if(row>=1&&row<=4){double ref=row==2||row==3?0:target;double yy=r.bottom()-r.height()*(ref-lo)/(hi-lo);QPen pen(QColor(130,145,155,160));pen.setStyle(Qt::DashLine);p.setPen(pen);p.drawLine(QPointF(r.left(),yy),QPointF(r.right(),yy));}
-            auto draw=[&](unsigned lane,int field,QColor col){
-                bool have=false;QPointF prev;uint64_t last=0;double latest=NAN;unsigned count=0,anomalies=0;
-                for(auto &q:s[lane]){
-                    if(q.now>now||now-q.now>10000000000ULL)continue;
-                    double v=value(q,field);if(!std::isfinite(v)){have=false;continue;}
-                    QPointF xy(r.right()-r.width()*double(now-q.now)/1e10,r.bottom()-r.height()*(std::clamp(v,lo,hi)-lo)/(hi-lo));
-                    bool anomaly=(row==1&&std::abs(v-target)>std::max(1.,target*.2))||(row==2&&std::abs(v)>2.);
-                    QPen pen(anomaly?QColor("#ff994f"):col);pen.setWidthF(1.3);p.setPen(pen);
-                    if(have&&q.now>last&&q.now-last<500000000ULL)p.drawLine(prev,xy);else p.drawPoint(xy);
-                    if(v>hi||v<lo)p.drawLine(xy,xy+QPointF(0,v>hi?4:-4));
-                    prev=xy;last=q.now;have=true;latest=v;++count;if(anomaly)++anomalies;
-                }
-                return count&&now-last<1500000000ULL?QString("%1 ms | %2/%3 flagged").arg(latest,0,'f',2).arg(anomalies).arg(count):QString("No current data");
-            };
-            p.save();p.setClipRect(r.adjusted(-1,-1,1,1));
-            auto label=draw(spec.lane,spec.field,spec.color);
-            if(row==0)draw(4,1,QColor("#eab865"));
-            if(row==4)draw(2,1,QColor("#65d6a3"));
-            if(row==5&&trace.streamActive)draw(3,1,QColor("#65d6a3"));
-            p.restore();p.setPen(fg);p.drawText(QRectF(8,y+18,width()-16,16),Qt::AlignLeft|Qt::AlignVCenter,label);
+        QFont small=font();small.setPointSizeF(std::max(9.,font().pointSizeF()));QFont title=small;title.setPointSizeF(small.pointSizeF()+2);title.setBold(true);
+        QFont metric=title;metric.setPointSizeF(title.pointSizeF()+3);
+        auto txt=[&](QRectF a,QString str,QFont f,QColor col,int align=Qt::AlignLeft|Qt::AlignVCenter){p.setFont(f);p.setPen(col);p.drawText(a,align,p.fontMetrics().elidedText(str,Qt::ElideRight,int(a.width())));};
+        int cols=width()>=650?2:1, gap=8,cw=(width()-(cols+1)*gap)/cols,ch=190;
+        int y=gap;
+        const int starts[]={0,2,8,10},counts[]={2,6,2,2};
+        const char* groups[]={"CAPTURE  /  Shared input","LIVE  /  OBS engine","RECORDING","STREAM"};
+        for(int group=0;group<4;++group){
+            bool enabled=group<2||(group==2?trace.recordingActive.load():trace.streamActive.load());
+            txt(QRectF(gap,y,width()-2*gap,25),QString(groups[group])+(group>=2?(enabled?"  ·  Active":"  ·  Offline"):""),title,fg);y+=30;
+            for(int j=0;j<counts[group];++j){
+                int i=starts[group]+j,x=gap+(j%cols)*(cw+gap),cy=y+(j/cols)*(ch+gap);
+                auto &spec=specs[i];QRectF card(x,cy,cw,ch);p.setPen(QPen(muted,1));p.setBrush(bg);p.drawRoundedRect(card,8,8);p.setBrush(Qt::NoBrush);
+                txt(QRectF(x+12,cy+7,cw-24,26),spec.title,title,fg);
+                double lo=i==2?-target:i==3?-2.:0,hi=i==2?target:i==3?2.:i==0?20.:i==6?std::max(10.,target):std::max(35.,target*2.5);
+                if(i==3||i==9||i==11){for(auto &q:s[spec.lane])if(q.now<=now&&now-q.now<=10000000000ULL){auto v=value(q,spec.field);if(std::isfinite(v))hi=std::max(hi,std::ceil(std::abs(v)));}if(i==3)lo=-hi;}
+                QRectF r(x+45,cy+65,std::max(1,cw-58),ch-105);
+                QColor grid=fg;grid.setAlpha(35);
+                for(int k=0;k<=5;++k){double xx=r.left()+r.width()*k/5;p.setPen(grid);p.drawLine(QPointF(xx,r.top()),QPointF(xx,r.bottom()));}
+                for(int k=0;k<=2;++k){double yy=r.bottom()-r.height()*k/2;p.setPen(grid);p.drawLine(QPointF(r.left(),yy),QPointF(r.right(),yy));txt(QRectF(x+3,yy-8,38,16),QString::number(lo+(hi-lo)*k/2,'f',i==3?1:0),small,fg,Qt::AlignRight|Qt::AlignVCenter);}
+                if(i==1||i==2||i==3||i==4||i==5||i==7){double ref=i==2||i==3?0:target;double yy=r.bottom()-r.height()*(ref-lo)/(hi-lo);QPen pen(muted);pen.setStyle(Qt::DashLine);p.setPen(pen);p.drawLine(QPointF(r.left(),yy),QPointF(r.right(),yy));}
+                auto draw=[&](unsigned lane,int field,QColor col){
+                    bool have=false;QPointF prev;uint64_t last=0,gen=0;double latest=NAN;unsigned flagged=0;
+                    for(auto &q:s[lane]){
+                        if(q.now>now||now-q.now>10000000000ULL)continue;
+                        if(last&&q.generation!=gen)have=false;
+                        double v=value(q,field);if(!std::isfinite(v)){have=false;continue;}
+                        QPointF xy(r.right()-r.width()*double(now-q.now)/1e10,r.bottom()-r.height()*(std::clamp(v,lo,hi)-lo)/(hi-lo));
+                        bool anomaly=(i==1&&std::abs(v-target)>std::max(1.,target*.2))||(i==2&&std::abs(v)>2.);
+                        QPen pen(anomaly?QColor("#ff9950"):col);pen.setWidthF(1.5);p.setPen(pen);
+                        if(have&&q.now>last&&q.now-last<500000000ULL)p.drawLine(prev,xy);else p.drawPoint(xy);
+                        if(v>hi||v<lo)p.drawLine(xy,xy+QPointF(0,v>hi?4:-4));prev=xy;last=q.now;gen=q.generation;have=true;latest=v;if(anomaly)++flagged;
+                    }
+                    if(!last||now-last>1500000000ULL)return QString("No current data");
+                    QString label=QString::number(latest,'f',i==2||i==3?4:3)+" ms";if(i==1||i==2)label+=QString(" | %1 flags").arg(flagged);return label;
+                };
+                QString m="Offline";if(enabled){p.save();p.setClipRect(r.adjusted(-1,-1,1,1));m=draw(spec.lane,spec.field,spec.color);if(spec.other>=0)draw(unsigned(spec.other),spec.otherField,spec.otherColor);p.restore();}
+                txt(QRectF(x+12,cy+32,cw-24,30),m,metric,enabled?fg:muted);
+                txt(QRectF(x+45,r.bottom()+1,50,17),"-10 s",small,fg);
+                txt(QRectF(r.right()-45,r.bottom()+1,45,17),"Now",small,fg,Qt::AlignRight|Qt::AlignVCenter);
+                if(spec.other>=0){p.setPen(QPen(spec.color,3));p.drawLine(x+12,cy+ch-12,x+22,cy+ch-12);p.setPen(QPen(spec.otherColor,3));p.drawLine(x+26,cy+ch-12,x+36,cy+ch-12);}
+                txt(QRectF(x+(spec.other>=0?42:12),cy+ch-21,cw-(spec.other>=0?54:24),18),spec.legend,small,fg);
+            }
+            y+=((counts[group]+cols-1)/cols)*(ch+gap)+6;
         }
-        p.setPen(fg);p.drawText(QRectF(45,height()-17,width()-55,16),Qt::AlignLeft,"-10 s");p.drawText(QRectF(45,height()-17,width()-55,16),Qt::AlignRight,"Now");
     }
 };
 }

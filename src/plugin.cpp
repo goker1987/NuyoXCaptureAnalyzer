@@ -18,40 +18,43 @@
 #include "render_sync_filter.hpp"
 #include "live_trace.hpp"
 OBS_DECLARE_MODULE()
-MODULE_EXPORT const char *obs_module_description(void){return "NuyoX OBS Engine Analyzer v0.3.0";}
+MODULE_EXPORT const char *obs_module_description(void){return "NuyoX OBS Engine Analyzer v0.3.1";}
 namespace {
 nuyox::LiveTrace trace;
 using nuyox::LiveLane;using nuyox::LiveEvent;
 std::atomic<bool> running{false};
 std::atomic<unsigned> filters{0};
-std::atomic<uint64_t> sourceGen{1},engineGen{1},streamGen{1};
+std::atomic<uint64_t> sourceGen{1},engineGen{1},streamGen{1},recordGen{1};
 QPointer<QWidget> dock;QPointer<QTimer> timer;QLabel *info=nullptr;
-obs_output_t *stream=nullptr;obs_source_t *capture=nullptr;
-uint64_t lastComposition=0;bool compositionSeen=false,exiting=false;
+obs_output_t *stream=nullptr,*recording=nullptr;obs_source_t *capture=nullptr;
+uint64_t lastComposition=0,tickWall=0,tickMedia=0;bool compositionSeen=false,exiting=false;
 constexpr auto dockId="nuyox-capture-analyzer";
 void tick(void*,float){
     if(!running)return;auto ts=obs_get_video_frame_time();
-    LiveEvent e{};e.now=os_gettime_ns();e.media=ts;e.generation=engineGen.load();trace.event(LiveLane::tick,e);
+    LiveEvent e{};e.now=os_gettime_ns();e.media=ts;e.generation=engineGen.load();tickWall=e.now;tickMedia=ts;trace.event(LiveLane::tick,e);
 }
 void rendered(void*){
     if(!running)return;auto ts=obs_get_video_frame_time();
     if(compositionSeen&&lastComposition==ts)return;
     lastComposition=ts;compositionSeen=true;
-    LiveEvent e{};e.now=os_gettime_ns();e.media=ts;e.generation=engineGen.load();trace.event(LiveLane::output,e);
+    LiveEvent e{};e.now=os_gettime_ns();e.media=ts;e.generation=engineGen.load();e.a=tickMedia==ts&&tickWall&&e.now>=tickWall?double(e.now-tickWall)/1e6:-1;trace.event(LiveLane::output,e);
 }
-void packet(obs_output_t*,encoder_packet *pkt,encoder_packet_time *timing,void*){
+void packet(obs_output_t*,encoder_packet *pkt,encoder_packet_time *timing,void* param){
     if(!running||!pkt||pkt->type!=OBS_ENCODER_VIDEO||pkt->track_idx!=0)return;
-    LiveEvent e{};e.now=os_gettime_ns();e.generation=streamGen.load();
+    LiveEvent e{};e.now=os_gettime_ns();bool rec=param!=nullptr;e.generation=rec?recordGen.load():streamGen.load();e.c=e.d=-1;
     if(pkt->dts_usec>=0&&uint64_t(pkt->dts_usec)<UINT64_MAX/1000-1)e.media=uint64_t(pkt->dts_usec)*1000+1;
     e.a=double(pkt->pts);e.b=double(pkt->dts);
     if(timing){if(timing->ferc>=timing->fer&&timing->fer)e.c=double(timing->ferc-timing->fer)/1e6;if(timing->pir>=timing->cts&&timing->cts)e.d=double(timing->pir-timing->cts)/1e6;}
-    trace.event(LiveLane::stream,e);
+    trace.event(rec?LiveLane::recording:LiveLane::stream,e);
 }
-void detach(){if(stream){obs_output_remove_packet_callback(stream,packet,nullptr);obs_output_release(stream);stream=nullptr;}}
+int recordToken=0;
+void detachOne(obs_output_t *&o,void *param){if(o){obs_output_remove_packet_callback(o,packet,param);obs_output_release(o);o=nullptr;}}
+void detach(){detachOne(stream,nullptr);detachOne(recording,&recordToken);}
 void syncStream(){
     auto *next=obs_frontend_streaming_active()?obs_frontend_get_streaming_output():nullptr;trace.streamActive=next!=nullptr;
-    if(next==stream){if(next)obs_output_release(next);return;}
-    detach();++streamGen;stream=next;if(stream)obs_output_add_packet_callback(stream,packet,nullptr);
+    if(next!=stream){detachOne(stream,nullptr);++streamGen;stream=next;if(stream)obs_output_add_packet_callback(stream,packet,nullptr);}else if(next)obs_output_release(next);
+    auto *rec=obs_frontend_recording_active()?obs_frontend_get_recording_output():nullptr;trace.recordingActive=rec!=nullptr;
+    if(rec!=recording){detachOne(recording,&recordToken);++recordGen;recording=rec;if(recording)obs_output_add_packet_callback(recording,packet,&recordToken);}else if(rec)obs_output_release(rec);
 }
 const char *filterName(void*){return "NuyoX Input Timing";}
 obs_properties_t *props(void*){
@@ -107,7 +110,7 @@ bool obs_module_load(void){
     obs_source_info f{};f.id="nuyox_input_timing";f.type=OBS_SOURCE_TYPE_FILTER;f.output_flags=OBS_SOURCE_ASYNC_VIDEO;f.get_name=filterName;f.create=makeFilter;f.destroy=destroyFilter;f.get_properties=props;f.filter_video=filterVideo;obs_register_source(&f);
     nuyox::registerRenderSync();
     auto *w=new QWidget;dock=w;auto *layout=new QVBoxLayout(w);layout->setContentsMargins(6,6,6,6);
-    auto *head=new QLabel("NuyoX OBS Engine Analyzer | 0.3.0");head->setStyleSheet("font-weight:600");layout->addWidget(head);
+    auto *head=new QLabel("NuyoX OBS Engine Analyzer | 0.3.1");head->setStyleSheet("font-size:16px;font-weight:600");layout->addWidget(head);
     info=new QLabel("Waiting for OBS");info->setWordWrap(true);layout->addWidget(info);
     auto *scroll=new QScrollArea;scroll->setWidgetResizable(true);scroll->setWidget(new nuyox::LiveGraph(trace));layout->addWidget(scroll,1);
     auto *note=new QLabel("Ingress: rolling profiler summary. Green/gold: mean/max. Live: engine callbacks, not screen presentation. Exact buffer decisions unavailable.");note->setWordWrap(true);layout->addWidget(note);

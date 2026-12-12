@@ -6,14 +6,14 @@
 #include <cmath>
 #include <algorithm>
 namespace nuyox {
-enum class LiveLane : unsigned { selected, tick, output, stream, profiler, count };
+enum class LiveLane : unsigned { selected, tick, output, stream, profiler, recording, count };
 constexpr unsigned laneCount=unsigned(LiveLane::count);
 struct LiveEvent { uint64_t now=0, media=0, engine=0, generation=0; double a=0,b=0,c=0,d=0; };
-struct LivePoint { uint64_t now=0; double arrival=0, media=0; bool arrivalValid=false,mediaValid=false; double phase=0,error=0; bool phaseValid=false,errorValid=false; };
+struct LivePoint { uint64_t now=0,generation=0; double aux=-1,aux2=-1; double arrival=0, media=0; bool arrivalValid=false,mediaValid=false; double phase=0,error=0; bool phaseValid=false,errorValid=false; };
 struct LiveDelta {
     LiveEvent last{},anchor{};
     LivePoint push(LiveEvent e) {
-        LivePoint p{};p.now=e.now;
+        LivePoint p{};p.now=e.now;p.generation=e.generation;
         if(e.generation!=last.generation){last={};anchor={};}
         if(!anchor.now&&e.media&&e.engine)anchor=e;
         if(last.now&&e.now>last.now){p.arrival=double(e.now-last.now)/1e6;p.arrivalValid=true;}
