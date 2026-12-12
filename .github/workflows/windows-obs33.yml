@@ -58,7 +58,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
-          name: NuyoXCaptureAnalyzer-0.1.0-OBS33.0.3-Windows-x64
+          name: NuyoXCaptureAnalyzer-0.1.1-OBS33.0.3-Windows-x64
           path: package/
           if-no-files-found: error
       - name: Publish experimental Windows package
@@ -67,10 +67,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $archive = "NuyoXCaptureAnalyzer-0.1.0-OBS33.0.3-Windows-x64.zip"
+          $archive = "NuyoXCaptureAnalyzer-0.1.1-OBS33.0.3-Windows-x64.zip"
           Copy-Item scripts/Install.cmd package/Install.cmd
           Copy-Item tools/reference-generator.html package/reference-generator.html
           Compress-Archive -Path package/* -DestinationPath $archive -Force
-          $tag = "v0.1.0-preview.$env:GITHUB_RUN_NUMBER"
-          gh release create $tag $archive --target $env:GITHUB_SHA --prerelease --title "NuyoX Capture Analyzer 0.1.0 preview $env:GITHUB_RUN_NUMBER" --notes "Experimental OBS 33.0.3 x64 plugin. Core tests passed and DLL compiled; hardware validation pending. Extract ZIP, close OBS and run Install.cmd as administrator. Reference ID cadence diagnostics and experimental audio sync with source/track selection. Use included reference-generator.html and AV-calibration.mkv; see INSTALL.md."
+          $tag = "v0.1.1-preview.$env:GITHUB_RUN_NUMBER"
+          gh release create $tag $archive --target $env:GITHUB_SHA --prerelease --title "NuyoX Capture Analyzer 0.1.1 preview $env:GITHUB_RUN_NUMBER" --notes "Experimental OBS 33.0.3 x64 plugin. Core tests passed and DLL compiled; hardware validation pending. Extract ZIP, close OBS and run Install.cmd as administrator. Simplified Video/Audio tabs, retry/reset and experimental automatic audio-track isolation with rollback. Use included reference-generator.html and AV-calibration.mkv; see INSTALL.md."
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

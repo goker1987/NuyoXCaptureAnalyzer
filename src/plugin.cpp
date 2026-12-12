@@ -16,6 +16,11 @@
 #include "measurement.hpp"
 #include "marker.hpp"
 #include <QCheckBox>
+#include <QTabWidget>
+#include <QGroupBox>
+#include <QScrollArea>
+#include <QProgressBar>
+#include <QHBoxLayout>
 #include <QSpinBox>
 #include <QClipboard>
 #include <QApplication>
@@ -24,7 +29,7 @@
 #include "audio_panel.hpp"
 
 OBS_DECLARE_MODULE()
-MODULE_EXPORT const char *obs_module_description(void) { return "NuyoX Capture Analyzer v0.1.0"; }
+MODULE_EXPORT const char *obs_module_description(void) { return "NuyoX Capture Analyzer v0.1.1"; }
 namespace {
 struct Probe {
     nuyox::Timing media, arrival;
@@ -39,7 +44,9 @@ std::atomic<bool> measuring{false};
 std::atomic<unsigned> filters{0};
 std::atomic<uint64_t> skipped{0};
 std::atomic<bool> markerMode{false};
-QCheckBox *markerCheck=nullptr;
+QLabel *videoSummary=nullptr;
+QProgressBar *progress=nullptr;
+QTabWidget *tabs=nullptr;
 QSpinBox *expectedStep=nullptr;
 QLabel *resultLabel=nullptr;
 unsigned expected=2;
@@ -122,6 +129,7 @@ void raw(void *,video_data *f) {
     output.last=sample; output.haveLast=true; ++output.sampled;
 }
 const char *filterName(void *) { return "NuyoX Input Timing"; }
+obs_properties_t *filterProps(void *) {auto *props=obs_properties_create();obs_properties_add_text(props,"info","Passive measurement only. Does not delay or modify video. Open Docks > NuyoX Capture Analyzer to start a test.",OBS_TEXT_INFO);return props;}
 void *makeFilter(obs_data_t *,obs_source_t *) { ++filters; return new int(0); }
 void destroyFilter(void *p) { --filters; delete static_cast<int*>(p); }
 obs_source_frame *filterVideo(void *,obs_source_frame *f) {
@@ -152,8 +160,8 @@ void start(bool timed,bool av=false) {
     {
         std::lock_guard<std::mutex> lock(mx);
         input={}; output={}; skipped=0; calibration=timed;
-        expected=unsigned(expectedStep->value()); captureConfigured=unsigned(captureRate->value()); hasRun=true; endNs=0; lagEnd=0;
-        markerMode=!av && markerCheck->isChecked(); seen.clear(); order.clear(); selected={};
+        expected=std::clamp(unsigned(std::lround(double(expectedStep->value())*vi.fps_den/vi.fps_num)),1u,8u); captureConfigured=unsigned(captureRate->value()); hasRun=true; endNs=0; lagEnd=0;
+        markerMode=!av && timed; seen.clear(); order.clear(); selected={};
         matched=unmatched=ambiguous=0;
         beginNs=os_gettime_ns(); warmUntil=beginNs+(timed?10000000000ULL:0);
         lagStart=obs_get_lagged_frames();
@@ -161,10 +169,10 @@ void start(bool timed,bool av=false) {
     video_scale_info conv{};
     conv.format=VIDEO_FORMAT_I420; conv.width=160; conv.height=90;
     conv.colorspace=VIDEO_CS_DEFAULT; conv.range=VIDEO_RANGE_DEFAULT;
-    if(av&&!audioPanel.begin(warmUntil,warmUntil+120000000000ULL,vi.fps_num?1000.0*vi.fps_den/vi.fps_num:0)) {status->setText("Audio calibration blocked");return;}
+    if(av&&!audioPanel.begin(warmUntil,warmUntil+120000000000ULL,vi.fps_num?1000.0*vi.fps_den/vi.fps_num:0)) {hasRun=false;status->setText("Audio calibration not started");progress->setValue(0);return;}
     obs_add_raw_video_callback(&conv,raw,nullptr); connected=true;
     measuring=true;
-    status->setText(timed?"Stabilizing (10 s)":"Live measurement");
+    progress->setValue(0);status->setText(timed?"Preparing test…":"Live analysis");
 }
 QString metrics(const Probe &p) {
     if(!p.media.valid) return QString("Awaiting frames (%1 observed)").arg(qulonglong(p.media.count));
@@ -180,8 +188,9 @@ void refresh() {
     if(!dock) return;
     auto now=os_gettime_ns();
     if(measuring&&avMode) audioPanel.tick();
+    if(measuring&&calibration)progress->setValue(now<warmUntil?0:int(std::min<uint64_t>(120,(now-warmUntil)/1000000000ULL)));
     if(measuring && calibration && now>=warmUntil+120000000000ULL) {
-        stop(true); status->setText("120 s measurement complete");
+        stop(true); progress->setValue(120);status->setText("Measurement complete");
     } else if(measuring && calibration) {
         if(now<warmUntil) status->setText("Stabilizing (10 s)");
         else status->setText(QString("Calibration: %1 / 120 s").arg((now-warmUntil)/1e9,0,'f',1));
@@ -193,7 +202,7 @@ void refresh() {
     const auto lag=measuring?obs_get_lagged_frames():lagEnd;
     QString report=QString("Sampled luma repeats: %1 / %2 (not verified duplicates)\n"
                            "OBS lagged frames: %3 | analyzer lock misses: %4\n"
-                           "Audio calibration: not implemented")
+                           "See Audio tab for sync results.")
         .arg(qulonglong(b.repeat)).arg(qulonglong(b.sampled))
         .arg(qulonglong(lag>=lagStart?lag-lagStart:0)).arg(qulonglong(skipped.load()));
     if(markerMode) {
@@ -214,10 +223,10 @@ void refresh() {
         if(skipped.load() || filters!=1) report+="\nWARNING: incomplete probe data; do not treat steps as conclusive.";
     }
     detail->setText(report);
-    if(!hasRun) { resultLabel->setText("RESULT: No measurement yet."); return; }
-    if(measuring && now<warmUntil) { resultLabel->setText("RESULT: Warming up."); return; }
+    if(!hasRun) { resultLabel->setText("RESULT: No measurement yet.");videoSummary->setText("Ready."); return; }
+    if(measuring && now<warmUntil) { resultLabel->setText("RESULT: Warming up.");if(!avMode)videoSummary->setText("Preparing test…");return; }
     if(!a.media.valid || !b.media.valid) {
-        resultLabel->setText("RESULT: INCOMPLETE — selected source or output data missing.");
+        resultLabel->setText("RESULT: INCOMPLETE — selected source or output data missing.");if(!avMode)videoSummary->setText("No video data — check capture source and filter.");
         return;
     }
     const auto lagged=lag>=lagStart?lag-lagStart:0;
@@ -251,9 +260,18 @@ void refresh() {
     }
     result+="\nTrue pre-selection capture rate: N/A (OBS filter runs after frame selection).";
     resultLabel->setText(result);
+    if(!avMode){
+        uint64_t total=0;for(auto n:b.markers.steps)total+=n;
+        QString brief=QString("%1 FPS output · %2 render lag").arg(b.media.fps(),0,'f',2).arg(qulonglong(lagged));
+        if(!markerMode)brief+="\nLive timing only — cadence not verified.";
+        else if(!total)brief+="\nNo reference IDs — run the full-screen generator and retry.";
+        else {brief+=QString("\nCadence deviations: %1 / %2").arg(qulonglong(total-b.markers.steps[expected])).arg(qulonglong(total));if(a.markers.invalid||b.markers.invalid||a.markers.gaps||b.markers.gaps||skipped.load()||filters!=1)brief+=" · incomplete coverage";}
+        videoSummary->setText(brief);
+    }
 }
 void onEvent(enum obs_frontend_event e,void *) {
     if(e==OBS_FRONTEND_EVENT_EXIT) {stop();audioPanel.shutdown();}
+    else if(measuring&&avMode&&(e==OBS_FRONTEND_EVENT_STREAMING_STARTING||e==OBS_FRONTEND_EVENT_RECORDING_STARTING||e==OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTING||e==OBS_FRONTEND_EVENT_SCENE_CHANGED)){stop();status->setText("Calibration stopped: OBS state changed.");}
 }
 }
 bool obs_module_load(void) {
@@ -261,41 +279,40 @@ bool obs_module_load(void) {
     info.id="nuyox_input_timing"; info.type=OBS_SOURCE_TYPE_FILTER;
     info.output_flags=OBS_SOURCE_ASYNC_VIDEO;
     info.get_name=filterName; info.create=makeFilter; info.destroy=destroyFilter;
-    info.filter_video=filterVideo;
+    info.filter_video=filterVideo;info.get_properties=filterProps;
     obs_register_source(&info);
     auto *w=new QWidget; dock=w;
-    auto *layout=new QVBoxLayout(w);
-    layout->addWidget(new QLabel("NuyoX Capture Analyzer | 0.1.0"));
-    status=new QLabel("Idle"); layout->addWidget(status);
-    auto *live=new QPushButton("Start Live Analysis");
-    auto *cal=new QPushButton("120-second measurement");
-    auto *end=new QPushButton("Stop");
-    markerCheck=new QCheckBox("Reference ID test (full-screen grid, no overlays)");
-    layout->addWidget(markerCheck);
-    layout->addWidget(new QLabel("Expected reference ID step (e.g. 240 Hz generator: +2 at 120 FPS, +4 at 60 FPS)"));
-    expectedStep=new QSpinBox; expectedStep->setRange(1,8); expectedStep->setValue(2); layout->addWidget(expectedStep);
-    layout->addWidget(new QLabel("Configured capture FPS (for report; does not change OBS)"));
-    captureRate=new QSpinBox;captureRate->setRange(1,360);captureRate->setValue(120);layout->addWidget(captureRate);
-    layout->addWidget(live); layout->addWidget(cal); layout->addWidget(end);
-    layout->addWidget(new QLabel("OBS selected source frames (post-selection async filter)"));
-    inLabel=new QLabel; inLabel->setWordWrap(true); layout->addWidget(inLabel);
-    layout->addWidget(new QLabel("OBS raw output"));
-    outLabel=new QLabel; outLabel->setWordWrap(true); layout->addWidget(outLabel);
-    detail=new QLabel; detail->setWordWrap(true); layout->addWidget(detail);
-    resultLabel=new QLabel("RESULT: No measurement yet."); resultLabel->setWordWrap(true);
-    resultLabel->setStyleSheet("font-weight: 600;");
-    layout->addWidget(resultLabel);
-    audioPanel.attach(w,layout);
-    auto *av=new QPushButton("Start 120-second audio sync");layout->addWidget(av);
+    auto *layout=new QVBoxLayout(w);layout->setContentsMargins(8,8,8,8);layout->setSpacing(6);
+    auto *head=new QLabel("NuyoX Capture Analyzer  |  0.1.1");head->setStyleSheet("font-weight:600;");layout->addWidget(head);
+    status=new QLabel("Ready");status->setWordWrap(true);layout->addWidget(status);
+    progress=new QProgressBar;progress->setRange(0,120);progress->setValue(0);progress->setFormat("%v / 120 s");layout->addWidget(progress);
+    tabs=new QTabWidget;layout->addWidget(tabs);
+    auto *videoTab=new QWidget;auto *videoLayout=new QVBoxLayout(videoTab);tabs->addTab(videoTab,"Video");
+    auto *audioTab=new QWidget;auto *audioLayout=new QVBoxLayout(audioTab);tabs->addTab(audioTab,"Audio");
+    auto *detailsTab=new QWidget;auto *detailsLayout=new QVBoxLayout(detailsTab);tabs->addTab(detailsTab,"Details");
+    auto *hint=new QLabel("For a cadence test, open reference-generator.html fullscreen on the gaming PC.");hint->setWordWrap(true);videoLayout->addWidget(hint);
+    videoSummary=new QLabel("Ready.");videoSummary->setWordWrap(true);videoLayout->addWidget(videoSummary);
+    auto *cal=new QPushButton("Start 2-minute cadence test");videoLayout->addWidget(cal);
+    auto *live=new QPushButton("Live timing");videoLayout->addWidget(live);videoLayout->addStretch();
+    auto *settings=new QGroupBox("Test configuration (does not change OBS)");auto *settingsLayout=new QVBoxLayout(settings);
+    settingsLayout->addWidget(new QLabel("Nominal reference generator Hz"));expectedStep=new QSpinBox;expectedStep->setRange(30,500);expectedStep->setValue(240);settingsLayout->addWidget(expectedStep);
+    settingsLayout->addWidget(new QLabel("Configured capture FPS"));captureRate=new QSpinBox;captureRate->setRange(1,360);captureRate->setValue(120);settingsLayout->addWidget(captureRate);detailsLayout->addWidget(settings);
+    auto *detailScroll=new QScrollArea;detailScroll->setWidgetResizable(true);auto *detailBody=new QWidget;auto *dl=new QVBoxLayout(detailBody);detailScroll->setWidget(detailBody);detailsLayout->addWidget(detailScroll);
+    dl->addWidget(new QLabel("OBS selected source frames"));
+    inLabel=new QLabel;inLabel->setWordWrap(true);dl->addWidget(inLabel);
+    dl->addWidget(new QLabel("OBS raw output"));
+    outLabel=new QLabel;outLabel->setWordWrap(true);dl->addWidget(outLabel);
+    detail=new QLabel;detail->setWordWrap(true);dl->addWidget(detail);
+    resultLabel=new QLabel("No measurement yet.");resultLabel->setWordWrap(true);dl->addWidget(resultLabel);
+    audioPanel.attach(audioTab,audioLayout,dl);
+    auto *av=new QPushButton("Start 2-minute audio test");audioLayout->addWidget(av);audioLayout->addStretch();
+    auto *bottom=new QHBoxLayout;auto *end=new QPushButton("Stop");auto *reset=new QPushButton("Reset");auto *copy=new QPushButton("Copy report");bottom->addWidget(end);bottom->addWidget(reset);bottom->addWidget(copy);layout->addLayout(bottom);
     QObject::connect(av,&QPushButton::clicked,w,[]{start(true,true);});
-    auto *copy=new QPushButton("Copy measurement report"); layout->addWidget(copy);
-    QObject::connect(copy,&QPushButton::clicked,w,[]{
-        QApplication::clipboard()->setText(status->text()+"\n"+resultLabel->text()+"\nSelected source:\n"+inLabel->text()+"\nOBS output:\n"+outLabel->text()+"\n"+detail->text()+"\n"+audioPanel.report());
-    });
-    layout->addStretch();
     QObject::connect(live,&QPushButton::clicked,w,[]{start(false);});
     QObject::connect(cal,&QPushButton::clicked,w,[]{start(true);});
     QObject::connect(end,&QPushButton::clicked,w,[]{stop();status->setText("Stopped");});
+    QObject::connect(reset,&QPushButton::clicked,w,[]{stop();audioPanel.reset();hasRun=false;{std::lock_guard<std::mutex> lock(mx);input={};output={};selected={};skipped=0;matched=unmatched=ambiguous=0;}status->setText("Ready");progress->setValue(0);});
+    QObject::connect(copy,&QPushButton::clicked,w,[]{QApplication::clipboard()->setText(status->text()+"\n"+resultLabel->text()+"\nSelected source:\n"+inLabel->text()+"\nOBS output:\n"+outLabel->text()+"\n"+detail->text()+"\n"+audioPanel.report());});
     auto *timer=new QTimer(w); QObject::connect(timer,&QTimer::timeout,w,[]{refresh();});
     if(!obs_frontend_add_dock_by_id(dockId,"NuyoX Capture Analyzer",w)) { delete w; return false; }
     timer->start(500);
