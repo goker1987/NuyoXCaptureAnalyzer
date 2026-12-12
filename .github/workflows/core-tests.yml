@@ -1,0 +1,10 @@
+name: Core tests
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  core:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DNUYOX_BUILD_PLUGIN=OFF
+      - run: cmake --build build --config Release
+      - run: ctest --test-dir build -C Release --output-on-failure
