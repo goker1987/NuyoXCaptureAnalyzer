@@ -6,16 +6,22 @@
 #include <cmath>
 #include <algorithm>
 namespace nuyox {
-enum class LiveLane : unsigned { selected, tick, output, count };
+enum class LiveLane : unsigned { selected, tick, output, stream, profiler, count };
 constexpr unsigned laneCount=unsigned(LiveLane::count);
-struct LiveEvent { uint64_t now=0, media=0; };
-struct LivePoint { uint64_t now=0; double arrival=0, media=0; bool arrivalValid=false,mediaValid=false; };
+struct LiveEvent { uint64_t now=0, media=0, engine=0, generation=0; double a=0,b=0,c=0,d=0; };
+struct LivePoint { uint64_t now=0; double arrival=0, media=0; bool arrivalValid=false,mediaValid=false; double phase=0,error=0; bool phaseValid=false,errorValid=false; };
 struct LiveDelta {
-    LiveEvent last{};
+    LiveEvent last{},anchor{};
     LivePoint push(LiveEvent e) {
         LivePoint p{};p.now=e.now;
+        if(e.generation!=last.generation){last={};anchor={};}
+        if(!anchor.now&&e.media&&e.engine)anchor=e;
         if(last.now&&e.now>last.now){p.arrival=double(e.now-last.now)/1e6;p.arrivalValid=true;}
-        if(last.now&&e.media&&last.media&&e.media>last.media){p.media=double(e.media-last.media)/1e6;p.mediaValid=true;}
+        if(last.now&&e.media&&last.media&&e.media>=last.media){p.media=double(e.media-last.media)/1e6;p.mediaValid=true;}
+        if(e.media&&e.engine&&anchor.now&&e.media>=anchor.media&&e.engine>=anchor.engine){
+            p.phase=(double(e.media-anchor.media)-double(e.engine-anchor.engine))/1e6;p.phaseValid=true;}
+        if(p.mediaValid&&last.engine&&e.engine>last.engine){p.error=p.media-double(e.engine-last.engine)/1e6;p.errorValid=true;}
+        if(last.media&&e.media<last.media){anchor=e;p.phaseValid=false;}
         last=e;return p;
     }
 };

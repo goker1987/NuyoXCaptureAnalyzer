@@ -95,5 +95,13 @@ int main() {
     CHECK(lp.arrivalValid&&lp.mediaValid&&std::abs(lp.arrival-16.666667)<0.001);
     CHECK(!q.pop(e));q.reset();CHECK(q.dropped()==0&&q.push({1,1}));
     auto backwards=delta.push({1016666666,1});CHECK(!backwards.arrivalValid&&!backwards.mediaValid);
-    std::cout << "Cadence, render calibration and live trace core tests passed\n";
+    nuyox::LiveDelta phase;
+    CHECK(phase.push({1000000000,2000000000,3000000000,1}).phaseValid);
+    auto early=phase.push({1016666667,2008333333,3016666667,1});
+    CHECK(early.errorValid&&std::abs(early.error+8.333334)<0.001);
+    auto recovered=phase.push({1033333334,2033333333,3033333334,1});
+    CHECK(std::abs(recovered.error-8.333333)<0.001&&std::abs(recovered.phase)<0.001);
+    auto changed=phase.push({1050000000,3000000000,3050000000,2});
+    CHECK(!changed.errorValid&&changed.phaseValid&&changed.phase==0);
+    std::cout << "Engine timing core tests passed\n";
 }
